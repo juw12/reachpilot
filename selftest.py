@@ -6713,5 +6713,13 @@ finally:
     auth_ap.SECRETS_PATH, auth_ap.TOKEN_PATH, auth_linkedin.run_oauth, auth_builtins.input = auth_kept
     shutil.rmtree(auth_home, ignore_errors=True)
 
+# --- The bot's feed (botfeed.py): figures by day, how a lane stands, and nothing personal in what is sent.
+import botfeed  # noqa: E402
+
+botfeed_said = io.StringIO()
+with contextlib.redirect_stdout(botfeed_said):
+    botfeed_code = botfeed.selftest()
+check(botfeed_code == 0, "botfeed: its own checks pass" + ("" if botfeed_code == 0 else ": " + botfeed_said.getvalue().strip()[:400]))
+
 print("\nALL PASSED" if not failures else f"\n{len(failures)} FAILED")
 sys.exit(1 if failures else 0)

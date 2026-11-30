@@ -708,6 +708,7 @@ again on the next daily run. `python patent_desk.py show` prints the desk.
 | `launch_auto.py` | hourly launch automations: an answer and one follow-up, invitations after approval, daily checks of a waiting document |
 | `shorts.py` | hourly: a channel's finished short videos, scheduled for X through Buffer one per posting day |
 | `findable.py` | daily: can a search engine find each project page; the Pages site's sitemap; IndexNow; Google through the bridge |
+| `botfeed.py` | every 30 minutes: hands a Telegram bot what was done each day, how each task stands and what is still open (report only; the key stays on this computer) |
 | `findable_bridge.gs` | the Search Console bridge: an Apps Script of your own that answers whether a page is in Google |
 | `replies.py` | every 30 minutes: comments and messages on Bluesky, Mastodon and Dev.to, with an answer you send or that goes by itself |
 | `gmail_answers.py` | the Gmail answers card: what Titip's Autopilot did with new Gmail on this PC, and its buttons |
