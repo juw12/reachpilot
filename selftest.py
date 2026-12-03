@@ -6128,6 +6128,16 @@ with tempfile.TemporaryDirectory() as mac_dir:
           and launchctl_calls[:2] == [("bootout", "gui/501/io.github.reachpilot.linkedin-posts"), ("bootstrap", "gui/501", str(agent_file))]
           and "every 30 minutes and at sign-in" in installed_line,
           "mac tasks: installing writes a launchd agent that runs every 30 minutes and at sign-in, with the PATH that finds gh, and loads it")
+    # A task that runs on some weekdays is a list of calendar entries in its launchd agent (3 Dec 2026 was a Thursday)
+    thursday_evening = datetime(2026, 12, 3, 21, 0)
+    monday_and_thursday = {"StartCalendarInterval": [{"Hour": 21, "Minute": 50, "Weekday": 1}, {"Hour": 21, "Minute": 50, "Weekday": 4}]}
+    check(machine._next_run(monday_and_thursday, None, thursday_evening) == datetime(2026, 12, 3, 21, 50)
+          and machine._next_run(monday_and_thursday, None, datetime(2026, 12, 3, 22, 0)) == datetime(2026, 12, 7, 21, 50)
+          and machine._next_run({"StartCalendarInterval": {"Hour": 9, "Minute": 0, "Weekday": 0}}, None, thursday_evening) == datetime(2026, 12, 6, 9, 0)
+          and machine._next_run({"StartCalendarInterval": {"Hour": 9, "Minute": 0, "Weekday": 7}}, None, thursday_evening) == datetime(2026, 12, 6, 9, 0)
+          and machine._next_run({"StartCalendarInterval": {"Hour": 20, "Minute": 50}}, None, thursday_evening) == datetime(2026, 12, 4, 20, 50)
+          and machine._next_run({"StartCalendarInterval": [{"Hour": 6, "Minute": 30}, {"Hour": 22, "Minute": 5}]}, None, thursday_evening) == datetime(2026, 12, 3, 22, 5),
+          "mac tasks: the next run of a task on some weekdays or several times a day is read from the list of its launchd entries, Sunday as 0 or 7")
     tool_folder = Path(tempfile.mkdtemp())
     (tool_folder / "gh").write_text("#!/bin/sh\n", encoding="utf-8")
     (tool_folder / "gh").chmod(0o755)

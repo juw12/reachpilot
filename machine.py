@@ -272,11 +272,25 @@ def task_note(name: str) -> dict:
         return {}
 
 
+def _next_calendar_run(entry: dict, now: datetime) -> datetime:
+    """The next time one launchd calendar entry fires. launchd counts weekdays from Sunday = 0 (7 is Sunday too);
+    an entry without a weekday fires every day."""
+    at = now.replace(hour=int(entry.get("Hour", 0)), minute=int(entry.get("Minute", 0)), second=0, microsecond=0)
+    weekday = entry.get("Weekday")
+    for ahead in range(8):
+        day = at + timedelta(days=ahead)
+        if day > now and (weekday is None or day.isoweekday() % 7 == int(weekday) % 7):
+            return day
+    return at + timedelta(days=1)
+
+
 def _next_run(agent: dict, started: datetime | None, now: datetime) -> datetime | None:
     calendar = agent.get("StartCalendarInterval")
     if calendar:
-        at = now.replace(hour=int(calendar.get("Hour", 0)), minute=int(calendar.get("Minute", 0)), second=0, microsecond=0)
-        return at if at > now else at + timedelta(days=1)
+        # One entry, or a list of them: a task that runs on some weekdays, or several times a day.
+        entries = [entry for entry in (calendar if isinstance(calendar, list) else [calendar]) if isinstance(entry, dict)]
+        if entries:
+            return min(_next_calendar_run(entry, now) for entry in entries)
     interval = int(agent.get("StartInterval") or 0)
     if interval and started:
         upcoming = started + timedelta(seconds=interval)
