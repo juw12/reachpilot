@@ -6731,5 +6731,13 @@ with contextlib.redirect_stdout(botfeed_said):
     botfeed_code = botfeed.selftest()
 check(botfeed_code == 0, "botfeed: its own checks pass" + ("" if botfeed_code == 0 else ": " + botfeed_said.getvalue().strip()[:400]))
 
+# --- The applications for the bot (appfeed.py): one row for each application, the answer read from the mail by rule.
+import appfeed  # noqa: E402
+
+appfeed_said = io.StringIO()
+with contextlib.redirect_stdout(appfeed_said):
+    appfeed_code = appfeed.selftest()
+check(appfeed_code == 0, "appfeed: its own checks pass" + ("" if appfeed_code == 0 else ": " + appfeed_said.getvalue().strip()[:400]))
+
 print("\nALL PASSED" if not failures else f"\n{len(failures)} FAILED")
 sys.exit(1 if failures else 0)
