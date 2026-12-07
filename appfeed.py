@@ -22,13 +22,25 @@ named in modules/botfeed/config.json under "applications":
     "open_applications"  the open applications: [{"company", "email", "region"}]
     "mail_seen"          the rows of the inbox as the mail reader saw them: {"seen": {"<sender , subject , first words>": <unix time>}}
     "places"             optional: {"<company>|<job number or position>": "<place>"} for applications whose mail names no place
+    "email_applications" optional: what the computer that applies knows of each mail of its "Email applications" task, which
+                         names no place: {"applications": {"<Message-ID>": {"company", "position", "place"}}, "not_in_mailbox":
+                         [{"to", "day", "company", "position", "place"}]} (applog.py writes it)
+    "portal_applications" optional: the applications that computer made on company sites: {"applications": [{"day", "company",
+                         "position", "ref", "place"}]} (applog.py). One that no mail told of is a row of its own.
     "replies"            optional: what came back to each e-mail application, read from the mailbox itself by its
                          conversation (job-digest's reply_reader.py, once a day): {"read": <unix time>, "applications":
                          {"<id>": {"log", "at", "day", "to", "subject", "said", "replies": [{"at", "from", "subject",
                          "words", "auto", "bounce", "failed", "how"}]}}}
 
 Each is a file, or "github:<owner>/<repo>/<path>" (read with gh, which must be logged in). A source that is not
-named or cannot be read is left out and said so; with no source at all nothing is sent.
+named or cannot be read is left out and said so; with no source at all nothing is sent. The last three are looked
+for beside "replies" when they are not named (places.json, email_applications.json, portal_applications.json in
+the same folder or repository): the applying computer writes them where the mailbox is written.
+
+The rows it hands the bot are also kept for the dashboard's card "What came back": on this computer
+(modules/botfeed/applications.json) and, so that a computer which does not read the mail shows the same figures
+as the bot, as "feed_copy" (a file or "github:<owner>/<repo>/<path>"; applications_feed.json beside "replies"
+when it is not named). The copy is written only when the rows changed.
 
 What the mail says is read by rule, not by a model: a confirmation of an applicant system is an application, "we
 regret", "not to move forward" and the like are a no, a request for an interview, a call or a next step is a
@@ -44,10 +56,12 @@ last read (the feed is hourly, the mailbox is read once a day), so no answer is 
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import date, datetime
 from pathlib import Path
 
@@ -60,7 +74,30 @@ TASK_PATH = "\\ReachPilot\\"
 TASK_NAME = "Applications feed"
 # A row as it is sent, in this order: the bot reads it by place.
 ROW = ("day", "lane", "company", "position", "place", "answer", "answered")
-SOURCE_DEFAULTS = {"sent_log": "", "jobs_index": "", "open_applications": "", "mail_seen": "", "places": "", "replies": ""}
+SOURCE_DEFAULTS = {"sent_log": "", "jobs_index": "", "open_applications": "", "mail_seen": "", "places": "", "replies": "",
+                   "email_applications": "", "portal_applications": ""}
+NOT_READ = ("feed_copy", "publish")   # named beside the sources: where this computer's feed and applog.py write
+BESIDE_REPLIES = ("places", "email_applications", "portal_applications")   # written where the replies file is
+FEED_FILE = botfeed.PRIVATE / "applications.json"   # the rows as they were last collected, or last fetched from the copy
+FEED_COPY_NAME = "applications_feed.json"
+FEED_STALE_MINUTES = 90     # a computer that does not collect asks for the copy again after this long
+FEED_RETRY_MINUTES = 10     # ... and after this long when the copy could not be read
+FEED_COLLECTS_MINUTES = 180 # a computer that collects every hour asks for the copy only when it stopped collecting
+CARD_ROWS = 8               # places and kinds of position the dashboard's card lists
+# The kinds of position, as the bot groups them (FAMILIES in the Worker), first fit.
+FAMILIES = (
+    ("Open application", r"^open application$"),
+    ("NPI / Product", r"\bnpi\b|\bnpd\b|new product|product (development|engineer)|\bpde\b"),
+    ("AI / Software", r"\bai\b|\bml\b|machine learning|deep learning|software|data scien|mlops|developer|solutions? architect|research scientist|libraries|\bhpc\b|vlsi|\bsoc\b|chip design|\bit\b"),
+    ("Mechanical / Design", r"mechanical|thermal|design engineer|tooling|\bcad\b|packaging|hardware design|robotics|materials"),
+    ("Quality / Supplier", r"quality|reliab|\bqa\b|\bqc\b|inspection|failure analysis|supplier|supply"),
+    ("Test / Validation", r"\btest|validation|verification|characteri[sz]ation|\bate\b"),
+    ("Process", r"process|yield|integration|photo|etch|thin films|\bcmp\b|\bwet\b|\beuv\b|litho"),
+    ("Manufacturing / Equipment", r"equipment|maintenance|manufactur|industrial|production|planning|operations|facilit|shift"),
+    ("R&D", r"r ?& ?d\b|research|development"),
+    ("Management", r"manager|\blead\b|\bhead\b|director|supervisor"),
+)
+FAMILY_RULES = tuple((name, re.compile(rule)) for name, rule in FAMILIES)
 
 # What a refusal says, and what an invitation says. A mail that says both is a refusal.
 NO = re.compile(r"regret to inform|not (?:to )?mov(?:e|ing) forward|not (?:been )?selected|unsuccessful|will not be (?:proceeding|moving|progressing)"
@@ -152,6 +189,63 @@ def read_source(where: str):
         except ValueError:
             return None
     return botfeed.read_json(Path(where).expanduser(), None)
+
+
+def named_sources(config: dict) -> dict:
+    """Where each source is: as the configuration names it, and what the applying computer writes beside "replies"."""
+    named = {**SOURCE_DEFAULTS, **(config.get("applications") if isinstance(config.get("applications"), dict) else {})}
+    replies = str(named.get("replies") or "").strip()
+    if "/" in replies.replace("\\", "/"):
+        folder = replies.replace("\\", "/").rsplit("/", 1)[0]
+        for name in BESIDE_REPLIES:
+            if not str(named.get(name) or "").strip():
+                named[name] = f"{folder}/{name}.json"
+        if not str(named.get("feed_copy") or "").strip():
+            named["feed_copy"] = f"{folder}/{FEED_COPY_NAME}"
+    return named
+
+
+def write_source(where: str, text: str, message: str) -> bool | None:
+    """Writes a file where a source is named (a path, or "github:<owner>/<repo>/<path>", with gh), only when its
+    words changed. -> True when it was written, None when it already said this, False when it could not be written."""
+    where = str(where or "").strip()
+    if not where:
+        return False
+    if not where.startswith("github:"):
+        path = Path(where).expanduser()
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return None
+        except OSError:
+            pass
+        try:
+            path.write_text(text, encoding="utf-8")
+            return True
+        except OSError:
+            return False
+    owner, repo, name = (where[len("github:"):].split("/", 2) + ["", ""])[:3]
+    address = f"repos/{owner}/{repo}/contents/{name}"
+    try:
+        asked = subprocess.run(["gh", "api", address], capture_output=True, timeout=90)
+        sha = ""
+        if asked.returncode == 0:
+            found = json.loads(asked.stdout.decode("utf-8"))
+            sha = str(found.get("sha") or "")
+            had = base64.b64decode(found.get("content") or "")
+            if had and had.decode("utf-8") == text:
+                return None
+            if not had and sha:     # too large for this answer: ask for the words themselves
+                whole = subprocess.run(["gh", "api", address, "-H", "Accept: application/vnd.github.raw"], capture_output=True, timeout=90)
+                if whole.returncode == 0 and whole.stdout.decode("utf-8") == text:
+                    return None
+        body = {"message": message, "content": base64.b64encode(text.encode("utf-8")).decode("ascii"), **({"sha": sha} if sha else {})}
+        with tempfile.TemporaryDirectory() as folder:
+            order = Path(folder) / "order.json"
+            order.write_text(json.dumps(body), encoding="utf-8")
+            done = subprocess.run(["gh", "api", "-X", "PUT", address, "--input", str(order)], capture_output=True, timeout=180)
+        return done.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def squeezed(text: object) -> str:
@@ -350,9 +444,28 @@ def place_of_record(record: dict) -> str:
     return ADDRESS_ENDS.get(squeezed(record.get("to")).lower().rsplit(".", 1)[-1], "")
 
 
-def put_exact(rows: list[dict], replies) -> list[dict]:
+def known_application(record: dict, position: str, known) -> dict:
+    """What the applying computer says of one mail of its other program: by the mail's Message-ID, else (a mail the
+    mailbox was not read for when it wrote) by the address, the day and the position. {} when it says nothing."""
+    if not isinstance(known, dict):
+        return {}
+    by_id = known.get("applications") if isinstance(known.get("applications"), dict) else {}
+    found = by_id.get(squeezed(record.get("mid")))
+    if isinstance(found, dict):
+        return found
+    to = squeezed(record.get("to")).lower()
+    for entry in known.get("not_in_mailbox") if isinstance(known.get("not_in_mailbox"), list) else ():
+        if (isinstance(entry, dict) and to and squeezed(entry.get("to")).lower() == to and entry.get("day") == record.get("day")
+                and same_position(entry.get("position"), position)):
+            return entry
+    return {}
+
+
+def put_exact(rows: list[dict], replies, known=None) -> list[dict]:
     """Puts what the mailbox says came back on the rows of the sent log. -> the applications that are not in the
-    sent log (another program sent them), as rows. Every row it knows is marked with the time the mailbox was read."""
+    sent log (another program sent them), as rows. Every row it knows is marked with the time the mailbox was read.
+    known: what the applying computer says of those other applications (the "email_applications" source); its
+    company and place stand before what the mail's own words and address let guess."""
     if not isinstance(replies, dict) or not isinstance(replies.get("applications"), dict):
         return []
     read_at = replies.get("read") if isinstance(replies.get("read"), (int, float)) else 0
@@ -376,8 +489,9 @@ def put_exact(rows: list[dict], replies) -> list[dict]:
         answer, answered = answer_of(record)
         position = squeezed(subject.group(1))
         opened = squeezed(record.get("subject")).lower().startswith("open application")
-        more.append({"day": record["day"], "lane": "email", "company": company_of_record(record),
-                     "position": "Open application" if opened else position, "place": place_of_record(record), "answer": answer, "answered": answered,
+        said = known_application(record, position, known)
+        more.append({"day": record["day"], "lane": "email", "company": squeezed(said.get("company")) or company_of_record(record),
+                     "position": "Open application" if opened else position, "place": squeezed(said.get("place")) or place_of_record(record), "answer": answer, "answered": answered,
                      "mail": plain(position), "sent": -2 - number, "flagged": False, "to": squeezed(record.get("to")).lower(), "logs": [], "checked": read_at})
     return more
 
@@ -498,6 +612,36 @@ def answer_emails(rows: list[dict], mails: list[dict]) -> list[dict]:
     return more
 
 
+def put_portal(rows: list[dict], portal) -> list[dict]:
+    """Puts the place of each application the applying computer made on a company site on the row a mail made for
+    it. -> the applications no mail told of, as rows.
+
+    A row is the application's when the company is the same and the mail named its job number, else when the
+    position is the same, else (the inbox cuts a long position short) when the one begins the other; the surer
+    way is tried for every application before the next. A row is one application's: two jobs of one name at one
+    company are two applications, though their mails made one row.
+    """
+    listed = portal.get("applications") if isinstance(portal, dict) else None
+    made = [one for one in (listed if isinstance(listed, list) else ()) if isinstance(one, dict) and squeezed(one.get("company"))
+            and squeezed(one.get("position")) and re.match(r"\d{4}-\d{2}-\d{2}$", str(one.get("day", "")))]
+    made.sort(key=lambda one: str(one["day"]))
+    ways = (lambda row, one: bool(squeezed(one.get("ref"))) and squeezed(one.get("ref")).upper() in row.get("refs", ()),
+            lambda row, one: plain(row["position"]) == plain(one["position"]),
+            lambda row, one: same_position(row["position"], one["position"]))
+    taken, placed = set(), set()
+    for way in ways:
+        for number, one in enumerate(made):
+            if number in placed:
+                continue
+            fits = [row for row in rows if row["lane"] == "portal" and id(row) not in taken and plain(row["company"]) == plain(one["company"]) and way(row, one)]
+            if fits:
+                taken.add(id(fits[0]))
+                placed.add(number)
+                fits[0]["place"] = fits[0]["place"] or squeezed(one.get("place"))
+    return [{"day": one["day"], "lane": "portal", "company": squeezed(one["company"]), "position": squeezed(one["position"]), "place": squeezed(one.get("place")),
+             "answer": "", "answered": "", "refs": {squeezed(one.get("ref")).upper()} - {""}, "mail": ""} for number, one in enumerate(made) if number not in placed]
+
+
 def put_places(rows: list[dict], places) -> None:
     known = {plain(key.split("|", 1)[0]) + "|" + plain(key.split("|", 1)[-1]): squeezed(place) for key, place in (places if isinstance(places, dict) else {}).items() if "|" in str(key)}
     for row in rows:
@@ -514,8 +658,7 @@ def collect(sources: dict | None = None, today: date | None = None) -> dict:
     """The feed: {"computer", "applications": [...]}; under "missing" the sources that could not be read, and
     under "left_out" how many rows the Worker has no room for."""
     config = botfeed.load_config()
-    named = {**SOURCE_DEFAULTS, **(config.get("applications") if isinstance(config.get("applications"), dict) else {})}
-    read = sources if sources is not None else {name: read_source(where) for name, where in named.items()}
+    read = sources if sources is not None else {name: read_source(where) for name, where in named_sources(config).items() if name not in NOT_READ}
     missing = [name for name in ("sent_log", "mail_seen") if read.get(name) is None]
     seen = read.get("mail_seen") if isinstance(read.get("mail_seen"), dict) else {}
     seen = seen.get("seen") if isinstance(seen.get("seen"), dict) else {}
@@ -528,9 +671,10 @@ def collect(sources: dict | None = None, today: date | None = None) -> dict:
                 continue  # the mailbox read this very mail: it is on its application already
             mails.append({"day": day_of_stamp(stamp), "stamp": float(stamp), "read": found})
     rows = email_rows(read.get("sent_log"), read.get("jobs_index"), read.get("open_applications"))
-    rows += put_exact(rows, read.get("replies"))
+    rows += put_exact(rows, read.get("replies"), read.get("email_applications"))
     rows += answer_emails(rows, mails)
     rows += portal_rows(mails)
+    rows += put_portal(rows, read.get("portal_applications"))
     put_places(rows, read.get("places"))
     last = (today or date.today()).isoformat()
     sent = []
@@ -580,6 +724,96 @@ def figures(feed: dict) -> str:
             f"{count(lambda row: row['answer'] == 'bounced')} not delivered, {count(lambda row: not row['answer'])} no answer; {by_place}")
 
 
+# ---------------------------------------------------------------- the rows, kept for the dashboard's card
+
+def feed_text(feed: dict) -> str:
+    return json.dumps(feed, ensure_ascii=False, indent=1) + "\n"
+
+
+def keep_feed(feed: dict, now: datetime | None = None, file: Path = FEED_FILE, copy: str | None = None) -> str:
+    """Keeps the rows that were collected: on this computer for its dashboard, and as the copy another computer's
+    dashboard reads. The copy is written only when the rows are not the ones kept before. -> "" or what went
+    wrong, for the log."""
+    kept = botfeed.read_json(file, {})
+    same = isinstance(kept, dict) and bool(kept.get("collected_here")) and kept.get("applications") == feed["applications"]
+    made = {"at": botfeed.local_iso(now or datetime.now()), "computer": feed.get("computer", ""), "applications": feed["applications"]}
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(feed_text({**made, "collected_here": True}), encoding="utf-8")
+    except OSError:
+        return "the rows could not be kept on this computer"
+    copy = named_sources(botfeed.load_config()).get("feed_copy", "") if copy is None else copy
+    if same or not copy:
+        return ""
+    wrote = write_source(copy, feed_text(made), f"Applications as the bot was fed them ({made['at'][:10]})")
+    return "" if wrote is not False else "the copy of the rows for another computer's dashboard could not be written"
+
+
+def fed(now: datetime | None = None, file: Path = FEED_FILE, copy: str | None = None) -> dict | None:
+    """The rows as they were last collected: {"at", "computer", "applications": [...]}; None when there are none.
+
+    A computer that collects them (appfeed.py runs here) has them in its file. A computer that does not asks for
+    the copy the collecting one writes: when it has no rows, when it last asked FEED_STALE_MINUTES ago, or
+    FEED_RETRY_MINUTES ago when the copy could not be read then. What it gets is kept in the same file."""
+    now = now or datetime.now()
+    kept = botfeed.read_json(file, None)
+    kept = kept if isinstance(kept, dict) and isinstance(kept.get("applications"), list) else None
+    if kept:
+        here = bool(kept.get("collected_here"))
+        asked = botfeed.parse_time(kept.get("asked") or kept.get("at"))
+        wait = FEED_COLLECTS_MINUTES if here and not kept.get("asked") else FEED_RETRY_MINUTES if kept.get("failed") else FEED_STALE_MINUTES
+        if asked and (now - asked).total_seconds() < wait * 60:
+            return kept
+    copy = named_sources(botfeed.load_config()).get("feed_copy", "") if copy is None else copy
+    found = read_source(copy) if copy else None
+    if isinstance(found, dict) and isinstance(found.get("applications"), list) and (kept is None or str(found.get("at") or "") > str(kept.get("at") or "")):
+        kept = {"at": str(found.get("at") or ""), "computer": str(found.get("computer") or ""), "applications": found["applications"]}
+    elif kept is None:
+        return None
+    else:
+        kept = {**kept, "failed": not isinstance(found, dict)}
+    kept = {**kept, "asked": botfeed.local_iso(now)}
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(feed_text(kept), encoding="utf-8")
+    except OSError:
+        pass
+    return kept
+
+
+def family_of(position: object) -> str:
+    """The kind of a position, as the bot groups them."""
+    title = squeezed(position).lower()
+    return next((name for name, rule in FAMILY_RULES if rule.search(title)), "Other")
+
+
+def card(rows: list[dict]) -> dict:
+    """The figures of the dashboard's card: how the applications were answered, in all, by place and by kind of
+    position. The places Singapore, Johor and Batam are counted together as "first" too (they are applied to first)."""
+    def counted(some: list[dict]) -> dict:
+        count = {"total": len(some), "yes": 0, "no": 0, "reply": 0, "bounced": 0, "none": 0}
+        for row in some:
+            count[row.get("answer") if row.get("answer") in ANSWERS else "none"] += 1
+        return count
+
+    def grouped(name_of) -> list[dict]:
+        groups: dict[str, list[dict]] = {}
+        for row in rows:
+            groups.setdefault(name_of(row), []).append(row)
+        ordered = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))
+        return [{"name": name, **counted(some)} for name, some in ordered[:CARD_ROWS]]
+
+    rows = [row for row in rows if isinstance(row, dict) and re.match(r"\d{4}-\d{2}-\d{2}$", str(row.get("day", "")))]
+    days = sorted(row["day"] for row in rows)
+    return {**counted(rows), "email": sum(1 for row in rows if row.get("lane") == "email"), "portal": sum(1 for row in rows if row.get("lane") == "portal"),
+            "since": days[0] if days else "", "until": days[-1] if days else "",
+            "first": counted([row for row in rows if row.get("place") in ("Singapore", "Johor", "Batam")]),
+            "places": grouped(lambda row: squeezed(row.get("place")) or "Place not known"), "families": grouped(lambda row: family_of(row.get("position"))),
+            "answered": sorted(({"day": row.get("answered") or row["day"], "company": row.get("company", ""), "position": row.get("position", ""),
+                                 "place": row.get("place", ""), "answer": row["answer"]} for row in rows if row.get("answer") in ("yes", "reply")),
+                               key=lambda one: one["day"], reverse=True)[:CARD_ROWS]}
+
+
 def run() -> int:
     config = botfeed.load_config()
     worker = str(config["worker"]).strip()
@@ -596,6 +830,9 @@ def run() -> int:
     if not feed["applications"]:
         botfeed.log("applications: no row to send; nothing sent")
         return 0 if len(missing) < 2 else 1
+    problem = keep_feed(feed)
+    if problem:
+        botfeed.log("applications: " + problem)
     status, said = botfeed.send(packed(feed), worker)
     if status == 200:
         botfeed.log("fed the bot: " + figures(feed))
@@ -773,6 +1010,75 @@ def selftest() -> int:
     check("where the applicant works is not where the job is", [place_of_record(at_one), place_of_record(by_one),
           place_of_record(wrote("I would like to apply for the QC Engineer position at Borealis Vietnam, as advertised on LinkedIn. I am an engineer in Batam"))], ["", "Singapore", "Vietnam"])
     check("the review names what was read", len(review(mailbox)), 5 + 8)
+    # What the applying computer says (applog.py): the company and the place of a mail of its other program, by
+    # the mail's Message-ID, or by address, day and position while the mailbox was not read for it yet.
+    posted = {**mailbox, "applications": {**mailbox["applications"],
+              "g6": {**mailbox["applications"]["g6"], "mid": "<6@mail.example>"},
+              "g7": {"log": "", "mid": "<7@mail.example>", "day": "2026-11-08", "to": "talent@gmail.com", "subject": "Application for Tooling Engineer \u2013 Sam Lee", "said": "Dear Sir", "replies": []}}}
+    says = {"applications": {"<6@mail.example>": {"message_id": "<6@mail.example>", "to": "someone@gmail.com", "company": "Zenith Parts", "position": "QC Engineer", "place": "Penang"}},
+            "not_in_mailbox": [{"to": "talent@gmail.com", "day": "2026-11-08", "company": "Eider Works", "position": "Tooling Engineer", "place": "Johor"},
+                               {"to": "talent@gmail.com", "day": "2026-11-09", "company": "Another Day", "position": "Tooling Engineer", "place": "Vietnam"}]}
+    placed = collect({"sent_log": sent_log, "jobs_index": index, "replies": posted, "email_applications": says, "mail_seen": {"seen": {}}}, today=date(2026, 12, 7))["applications"]
+    check("the applying computer names the company and the place of its own mails",
+          sorted(f"{row['company']}|{row['position']}|{row['place']}" for row in placed if row["position"] in ("QC Engineer", "Tooling Engineer") and row["day"] >= "2026-11-07"),
+          ["Eider Works|Tooling Engineer|Johor", "Zenith Parts|QC Engineer|Penang"])
+    check("what it does not know stays as the mail lets guess", [f"{row['company']}|{row['place']}" for row in placed if row["position"] == "Process Engineer"], ["Acme Tech|Singapore"])
+    check("a file of another shape changes nothing", told(collect({"sent_log": sent_log, "jobs_index": index, "replies": mailbox, "email_applications": ["no"], "portal_applications": "no",
+                                                                   "mail_seen": {"seen": {}}}, today=date(2026, 12, 7))["applications"]), told(exact))
+    # The applications it made on company sites: the place goes on the row a mail made, by the job number or the
+    # position; an application no mail told of is a row of its own; two jobs of one name are two applications.
+    sites = {"applications": [
+        {"day": "2026-11-10", "company": "ACME", "position": "Sr Product Eng.", "ref": "JR2000001", "place": "Taiwan"},          # the mail named this number
+        {"day": "2026-11-12", "company": "Borealis", "position": "Engineer, Yield Enhancement", "ref": "JR300", "place": "Singapore"},   # no number in the mail: by position
+        {"day": "2026-11-13", "company": "Borealis", "position": "Engineer, Yield Enhancement", "ref": "JR301", "place": "Johor"},       # the same name, another job
+        {"day": "2026-11-05", "company": "Dune AI", "position": "Thermal Engineer", "ref": "", "place": "Batam"},                     # no mail told of it
+        {"day": "2027-01-01", "company": "Corvid", "position": "A day to come", "ref": "JR9", "place": "Japan"},
+        {"day": "", "company": "Corvid", "position": "No day", "ref": "JR8", "place": "Japan"}, "not a row"]}
+    with_sites = collect({"sent_log": sent_log, "jobs_index": index, "mail_seen": {"seen": seen}, "portal_applications": sites,
+                          "places": {"Corvid|Senior NPI Engineer": "Penang"}}, today=date(2026, 12, 7))["applications"]
+    portal = sorted(f"{row['day']}|{row['company']}|{row['position']}|{row['place']}|{row['answer']}" for row in with_sites if row["lane"] == "portal")
+    check("site applications: the place on the mail's row, and a row for what no mail told of", portal, sorted([
+        day_of_stamp(1794900000) + "|Acme|Senior Product Engineer|Taiwan|no", day_of_stamp(1794900100) + "|Borealis|Engineer, Yield Enhancement|Singapore|",
+        "2026-11-13|Borealis|Engineer, Yield Enhancement|Johor|", "2026-11-05|Dune AI|Thermal Engineer|Batam|", day_of_stamp(1796100000) + "|Dune AI|Software Engineer||yes",
+        day_of_stamp(1794900300) + "|Corvid|Senior NPI Engineer|Penang|", day_of_stamp(1796600000) + "|Acme|Senior Interconnect Engineer - Manufacturing||yes",
+        day_of_stamp(1795600000) + "|Borealis|HBM PROCESS ENGINEER||no"]))
+    # The rows are kept for the dashboard's card: on the computer that collects them, and as a copy for another.
+    with tempfile.TemporaryDirectory() as folder:
+        here, copy, other = Path(folder) / "here" / "applications.json", str(Path(folder) / "applications_feed.json"), Path(folder) / "other" / "applications.json"
+        noon = datetime(2026, 12, 7, 12, 0, 0)
+        check("the first rows are kept and copied", [keep_feed(feed, noon, here, copy), botfeed.read_json(Path(copy), {}).get("applications") == rows,
+              "collected_here" in botfeed.read_json(Path(copy), {}), botfeed.read_json(here, {}).get("collected_here")], ["", True, False, True])
+        Path(copy).write_text("changed by hand", encoding="utf-8")
+        check("the same rows are not copied again", [keep_feed(feed, noon.replace(hour=13), here, copy), Path(copy).read_text(encoding="utf-8"),
+              botfeed.parse_time(botfeed.read_json(here, {})["at"]).hour], ["", "changed by hand", 13])
+        fewer = {**feed, "applications": rows[:-1]}
+        check("other rows are", [keep_feed(fewer, noon.replace(hour=14), here, copy), len(botfeed.read_json(Path(copy), {})["applications"])], ["", len(rows) - 1])
+        check("a copy that cannot be written is said", keep_feed(feed, noon.replace(hour=14, minute=30), here, str(Path(folder) / "no" / "such" / "folder.json")),
+              "the copy of the rows for another computer's dashboard could not be written")
+        check("the collecting computer reads its own rows", [len(fed(noon.replace(hour=15), here, copy)["applications"]), fed(noon, Path(folder) / "none.json", "")], [len(rows), None])
+        got = fed(noon.replace(hour=15), other, copy)
+        check("another computer fetches the copy and keeps it", [len(got["applications"]), got["computer"], botfeed.read_json(other, {}).get("collected_here")], [len(rows) - 1, feed["computer"], None])
+        Path(copy).write_text(feed_text({"at": botfeed.local_iso(noon.replace(hour=16)), "computer": "PC", "applications": rows[:2]}), encoding="utf-8")
+        check("it asks again only after a while", [len(fed(noon.replace(hour=15, minute=30), other, copy)["applications"]), len(fed(noon.replace(hour=17), other, copy)["applications"])], [len(rows) - 1, 2])
+        Path(copy).unlink()
+        check("a copy that is gone leaves the rows it had", len(fed(noon.replace(hour=20), other, copy)["applications"]), 2)
+        check("a file is written only when its words changed", [write_source(copy, "a", "m"), write_source(copy, "a", "m"), write_source(copy, "b", "m"), write_source("", "b", "m")], [True, None, True, False])
+    check("the kinds of position, as the bot groups them", [family_of("Senior NPI Engineer"), family_of("Open application"), family_of("ENGINEER, THIN FILMS EQUIPMENT"),
+          family_of("Thermal Design Engineer"), family_of("Section Supervisor"), family_of("Accountant")],
+          ["NPI / Product", "Open application", "Process", "Mechanical / Design", "Management", "Other"])
+    shown = card(with_sites)
+    check("the card: every application is counted once, by its answer", [shown["total"], shown["yes"] + shown["no"] + shown["reply"] + shown["bounced"] + shown["none"], shown["email"] + shown["portal"]],
+          [len(with_sites)] * 3)
+    check("the card: the places that go first", [shown["first"]["total"], [place["name"] for place in shown["places"]][0], sum(place["total"] for place in shown["places"])],
+          [sum(1 for row in with_sites if row["place"] in ("Singapore", "Johor", "Batam")), "Place not known", len(with_sites)])
+    check("the card: who said yes, newest first", [(one["company"], one["answer"]) for one in shown["answered"]][:2], [("Acme", "yes"), ("Dune AI", "yes")])
+    check("the card of no rows", [card([])["total"], card([])["places"], card([{"day": "?"}])["total"]], [0, [], 0])
+    check("where the sources are: beside the replies file when they are not named", [
+        named_sources({"applications": {"replies": "github:sam/mail/replies.json"}})["email_applications"],
+        named_sources({"applications": {"replies": "github:sam/mail/replies.json", "places": "C:/mine/places.json"}})["places"],
+        named_sources({"applications": {"replies": "/home/sam/mail/replies.json"}})["portal_applications"],
+        named_sources({"applications": {}})["places"], named_sources({})["email_applications"]],
+        ["github:sam/mail/email_applications.json", "C:/mine/places.json", "/home/sam/mail/portal_applications.json", "", ""])
     check("thanks for more than the reminder is still an answer to it",
           said_by("Thank you for your time, effort, and for following up on your application. Should your profile be shortlisted, a consultant will contact you."), "reply")
     many = [{"day": f"2026-11-{number + 1:02d}", "lane": "email", "company": "Plant Ltd", "position": "NPI Engineer", "place": "Batam",
@@ -822,8 +1128,7 @@ if __name__ == "__main__":
             print(json.dumps(made["applications"], ensure_ascii=False, indent=1))
         sys.exit(0)
     if command == "answers":
-        named = {**SOURCE_DEFAULTS, **(botfeed.load_config().get("applications") or {})}
-        print("\n".join(review(read_source(named["replies"]))))
+        print("\n".join(review(read_source(named_sources(botfeed.load_config())["replies"]))))
         sys.exit(0)
     if command == "hash":
         print(botfeed.key_hash())

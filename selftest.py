@@ -6739,5 +6739,36 @@ with contextlib.redirect_stdout(appfeed_said):
     appfeed_code = appfeed.selftest()
 check(appfeed_code == 0, "appfeed: its own checks pass" + ("" if appfeed_code == 0 else ": " + appfeed_said.getvalue().strip()[:400]))
 
+# --- The dashboard's card "What came back": the rows the bot is fed, counted for the two Job search pages.
+import re as answers_re  # noqa: E402
+
+answers_page = (Path(__file__).resolve().parent / "dashboard.html").read_text(encoding="utf-8")
+check("function answersCard(a) {" in answers_page and answers_page.count("${answersCard(d.hub.answers)}") == 2
+      and 'if (!a || !a.installed || !a.total) return "";' in answers_page,
+      "answers card: drawn on the Jobs page and on the E-mail page, and not at all without rows")
+answers_fed = appfeed.fed
+hub._cache.clear()
+appfeed.fed = lambda: None
+check(hub.answers_section() == {"installed": False}, "answers card: no rows on this computer and no copy to ask for is 'not set up'")
+hub._cache.clear()
+appfeed.fed = lambda: {"at": "2026-12-07T18:00:08+07:00", "computer": "PC", "applications": [
+    {"day": "2026-11-02", "lane": "email", "company": "Acme", "position": "NPI Engineer", "place": "Johor", "answer": "yes", "answered": "2026-11-09"},
+    {"day": "2026-11-03", "lane": "portal", "company": "Borealis", "position": "Process Engineer", "place": "Taiwan", "answer": "", "answered": ""}]}
+answers_shown = hub.answers_section()
+appfeed.fed = answers_fed
+hub._cache.clear()
+check(answers_shown.get("installed") is True and answers_shown.get("total") == 2 and answers_shown.get("yes") == 1 and answers_shown.get("none") == 1
+      and answers_shown.get("first", {}).get("total") == 1 and answers_re.match(r"2026-12-0[78] \d\d:\d\d$", answers_shown.get("at", ""))
+      and answers_shown.get("computer") == "PC" and answers_shown.get("collected_here") is False,
+      "answers card: the figures of the rows, when they were read and on which computer")
+
+# --- What the applying computer says of its applications (applog.py): the place of each, by rule.
+import applog  # noqa: E402
+
+applog_said = io.StringIO()
+with contextlib.redirect_stdout(applog_said):
+    applog_code = applog.selftest()
+check(applog_code == 0, "applog: its own checks pass" + ("" if applog_code == 0 else ": " + applog_said.getvalue().strip()[:400]))
+
 print("\nALL PASSED" if not failures else f"\n{len(failures)} FAILED")
 sys.exit(1 if failures else 0)
