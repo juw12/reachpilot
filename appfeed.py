@@ -3,7 +3,7 @@
 It runs on the computer where the mail is read, which need not be the one that applies: the applications that
 went out by e-mail are in the sent log of the e-mail lane, and what the companies answered is in the inbox.
 From both it makes one row for each application (when, where, which company, which position, and the answer:
-yes, no, another reply, or none yet) and hands the rows to the bot, which draws them (/jobs) and shows them in
+yes, no, a reply of a person with no decision in it, not delivered, or none yet) and hands the rows to the bot, which draws them (/jobs) and shows them in
 its app.
 
     python appfeed.py            collect and send (quiet when the Worker is not ready yet)
@@ -27,7 +27,10 @@ named or cannot be read is left out and said so; with no source at all nothing i
 
 What the mail says is read by rule, not by a model: a confirmation of an applicant system is an application, "we
 regret", "not to move forward" and the like are a no, a request for an interview, a call or a next step is a
-yes. Every other reply to an e-mail application counts as a reply that is neither.
+yes. What else comes back to an e-mail application is read too: a mail that could not be delivered is "bounced",
+an automatic reply (out of office, "we have received your application") is no answer, and only what a person
+wrote without a yes or a no in it is a "reply". The sent log's "replied" is not an answer: it only says that
+some mail came from the recipient's domain, and for an address at gmail.com that is any mail at all.
 """
 from __future__ import annotations
 
@@ -40,7 +43,7 @@ from pathlib import Path
 
 import botfeed
 
-ANSWERS = ("yes", "no", "reply")
+ANSWERS = ("yes", "no", "reply", "bounced")
 ROWS_MOST = 1200
 TASK_PATH = "\\ReachPilot\\"
 TASK_NAME = "Applications feed"
@@ -50,16 +53,26 @@ SOURCE_DEFAULTS = {"sent_log": "", "jobs_index": "", "open_applications": "", "m
 
 # What a refusal says, and what an invitation says. A mail that says both is a refusal.
 NO = re.compile(r"regret to inform|not (?:to )?mov(?:e|ing) forward|not (?:been )?selected|unsuccessful|will not be (?:proceeding|moving|progressing)"
-                r"|other candidates|position has been filled|unable to (?:offer|proceed)|not be able to offer|decided not to", re.I)
+                r"|other candidates|position has been filled|unable to (?:offer|proceed)|not be able to offer|decided not to"
+                r"|unfortunate|sad to inform|not suitable|will not proceed|only open (?:for|to)|need singaporean|singapore citizens|citizens and (?:permanent|prs?\b)", re.I)
 YES = re.compile(r"\binterview\b|schedul(?:e|ing) (?:a |an )?(?:call|chat|time|link|interview)|speak(?:ing)? with you|next step|phone screen"
                  r"|available (?:for|to) (?:a )?(?:call|chat|discussion|interview)|would like to (?:invite|arrange|discuss)|have a chat|call you", re.I)
+# What comes back to an e-mail application and is no answer: the mail did not arrive, or a machine answered it.
+# "If you are shortlisted we will call you for an interview" is such a mail, not an invitation.
+BOUNCED = re.compile(r"address not found|wasn['\u2019]?t delivered|could ?n[o'\u2019]t be delivered|message blocked|delivery has failed"
+                     r"|undeliverable|delivery status notification|recipient address rejected|mailbox (?:is )?full", re.I)
+AUTOMATIC = re.compile(r"automatic reply|auto[- ]?reply|auto[- ]generated|out of (?:the )?office|\bon (?:annual |medical |maternity )?leave\b|do not reply"
+                       r"|if you are shortlisted|only shortlisted|shortlisted candidates? will|will be reviewed|will review (?:all|your)"
+                       r"|delivery incomplete|temporary problem (?:while )?delivering", re.I)
 # Mail that is about no application at all, though it may use the same words.
 NOT_ABOUT_JOBS = re.compile(r"\[[\w.-]+/[\w.-]+\]|run failed|pull request|delivery (?:status|has failed)|undeliverable|postmaster", re.I)
 RECEIVED = re.compile(r"received your application|has been received|thank you for applying|taking the time to apply|direct submission or referral"
                       r"|application received|your recent application|successfully received your application", re.I)
 JOB_NUMBER = re.compile(r"\b(?:JR[- ]?\d{4,}|R-?\d{5,})\b", re.I)
 # An application that went out by e-mail, as its subject names it: "Application: <position> - <name>".
-SUBJECT = re.compile(r"(?:(?:Re|RE|Fw|FW|Fwd|Tr\u1ea3 l\u1eddi|Automatic reply): ?)*(?:Open )?[Aa]pplication(?: for|:)\s+(.+?)\s+[\u2013-]\s+[A-Z][a-z]+ [A-Z][a-z]+")
+# It begins a part of the row (sender , subject , first words), after "Re:" and the like: "we have received your
+# application for the position of Engineer - Area Manufacturing" in the words of a receipt is no such subject.
+SUBJECT = re.compile(r"(?:^| , )(?:[^,]{0,80}?: ?)?(?:Open [Aa]|A)pplication(?: for|:)\s+(.+?)\s+[\u2013-]\s+[A-Z][a-z]+ [A-Z][a-z]+")
 # Where a mail of an applicant system names the position, and the job number when it has one.
 POSITION_RULES = (
     re.compile(r"application for the (?P<ref>JR\d+) (?P<position>.+?) role has been received"),
@@ -157,23 +170,31 @@ def company_in(text: str) -> str:
 def read_mail(text: str) -> dict | None:
     """What one row of the inbox says about an application.
 
-    -> {"kind": "sent" | "yes" | "no", "company", "position", "ref", "subject"} or None when it says nothing.
+    -> {"kind", "company", "position", "ref", "subject"} or None when it says nothing.
     subject: the position of an e-mail application that this mail answers ("" for a mail of an applicant system).
+    kind: "sent" | "yes" | "no" for a mail of an applicant system; for a mail that answers an e-mail application
+    "yes" | "no" | "bounced" (it did not arrive) | "auto" (a machine answered) | "reply" (a person, with no decision).
     """
     text = squeezed(text)
-    if not text or NOT_ABOUT_JOBS.search(text):
+    if not text:
+        return None
+    answered = SUBJECT.search(text)
+    subject = squeezed(answered.group(1)) if answered else ""
+    if subject and BOUNCED.search(text):
+        return {"kind": "bounced", "company": "", "position": subject, "ref": "", "subject": subject, "words": text.lower()}
+    if NOT_ABOUT_JOBS.search(text):
         return None
     refused = bool(NO.search(text))
-    invited = not refused and bool(YES.search(text))
-    received = not refused and not invited and bool(RECEIVED.search(text))
+    automatic = not refused and bool(AUTOMATIC.search(text))
+    invited = not refused and not automatic and bool(YES.search(text))
+    received = not refused and not invited and (automatic or bool(RECEIVED.search(text)))
+    if subject and not (refused or invited):
+        return {"kind": "auto" if received else "reply", "company": "", "position": subject, "ref": "", "subject": subject}
     if not (refused or invited or received):
         return None
     position, ref = position_in(text)
-    answered = SUBJECT.search(text)
-    subject = squeezed(answered.group(1)) if answered else ""
-    if received and (subject or not position):
-        # An automatic reply to an e-mail application, or a receipt that names no position: no application of its own.
-        return None
+    if received and not position:
+        return None  # a receipt that names no position: no application that could be told from another
     if not ref:
         number = JOB_NUMBER.search(text)
         ref = number.group(0).upper().replace(" ", "").replace("-", "") if number and position else ""
@@ -192,11 +213,11 @@ def email_rows(sent_log, jobs_index, open_applications) -> list[dict]:
     for number, mail in enumerate((sent_log or {}).get("emails", []) if isinstance(sent_log, dict) else []):
         if not isinstance(mail, dict) or not re.match(r"\d{4}-\d{2}-\d{2}$", str(mail.get("date", ""))):
             continue
-        answer = "reply" if mail.get("replied") else ""
         subject = SUBJECT.search(str(mail.get("subject", "")))
         titles = [squeezed(title) for title in mail.get("titles", []) if squeezed(title)]
         urls = [str(url) for url in mail.get("urls", []) if url]
-        shared = {"day": mail["date"], "lane": "email", "answer": answer, "answered": "", "sent": number,
+        shared = {"day": mail["date"], "lane": "email", "answer": "", "answered": "", "sent": number, "flagged": bool(mail.get("replied")),
+                  "to": squeezed(mail.get("recipient")).lower(),
                   "mail": plain(subject.group(1)) if subject else plain(mail.get("subject"))}
         if not urls:
             company = opened.get(str(mail.get("recipient", "")).lower(), {})
@@ -259,26 +280,36 @@ def answer_emails(rows: list[dict], mails: list[dict]) -> list[dict]:
     """Puts what was answered to an e-mail application on its rows. -> the answers that fit no row, as rows.
 
     Many applications go out under the same subject, and the inbox does not say which of them a reply answers. So
-    one reply answers one mail: of the mails with that subject that had gone out by then, one that is known to be
-    replied to and has no yes or no yet, and of those the newest.
+    one reply answers one mail: of the mails with that subject that had gone out by then, one that has no yes or
+    no yet, first one the sent log knows a mail came back for, and of those the newest.
+    A yes or a no stays: a later out-of-office or bounced follow-up does not take it away. A reply with no decision
+    and a mail that did not arrive are put on a row the sent log has, and make no row of their own; for them the
+    subject must be the same to the letter, and a mail that did not arrive must name the address it was sent to
+    (a copy to a second address that was refused says nothing about the application).
     """
     more = []
     for mail in mails:
         read = mail["read"]
-        if not read["subject"] or read["kind"] not in ("yes", "no"):
+        if not read["subject"] or read["kind"] not in ANSWERS:
             continue
+        decided = read["kind"] in ("yes", "no")
         wanted = plain(read["subject"])
         fits = [row for row in rows if row["lane"] == "email" and row["mail"] and row["day"] <= mail["day"]
                 and (row["mail"] == wanted or row["mail"].startswith(wanted) or wanted.startswith(row["mail"]))]
+        if not decided:
+            fits = [row for row in fits if row["answer"] not in ("yes", "no") and row["mail"] == wanted
+                    and (read["kind"] != "bounced" or (row["to"] and row["to"] in read["words"]))]
         hit = []
         if fits:
-            best = max(fits, key=lambda row: (row["answer"] not in ("yes", "no"), row["answer"] == "reply", row["day"], row["sent"]))
+            best = max(fits, key=lambda row: (row["answer"] not in ("yes", "no"), row["answer"] != "bounced", row["flagged"], row["day"], row["sent"]))
             hit = [row for row in fits if row["sent"] == best["sent"]]
+        if not hit and not decided:
+            continue
         if not hit:
             hit = [row for row in more if row["mail"] == wanted]
         if not hit:
             hit = [{"day": mail["day"], "lane": "email", "company": read["company"], "position": read["subject"], "place": "", "answer": "", "answered": "",
-                    "mail": wanted, "sent": -1}]
+                    "mail": wanted, "sent": -1, "flagged": False, "to": ""}]
             more.append(hit[0])
         for row in hit:
             row["answer"], row["answered"] = read["kind"], mail["day"]
@@ -338,8 +369,8 @@ def figures(feed: dict) -> str:
         places[row["place"] or "place not known"] = places.get(row["place"] or "place not known", 0) + 1
     by_place = ", ".join(f"{name} {much}" for name, much in sorted(places.items(), key=lambda item: -item[1])[:6])
     return (f"{len(rows)} applications ({count(lambda row: row['lane'] == 'email')} by e-mail, {count(lambda row: row['lane'] == 'portal')} on company sites): "
-            f"{count(lambda row: row['answer'] == 'yes')} yes, {count(lambda row: row['answer'] == 'no')} no, {count(lambda row: row['answer'] == 'reply')} other replies, "
-            f"{count(lambda row: not row['answer'])} no answer; {by_place}")
+            f"{count(lambda row: row['answer'] == 'yes')} yes, {count(lambda row: row['answer'] == 'no')} no, {count(lambda row: row['answer'] == 'reply')} replied without a decision, "
+            f"{count(lambda row: row['answer'] == 'bounced')} not delivered, {count(lambda row: not row['answer'])} no answer; {by_place}")
 
 
 def run() -> int:
@@ -394,7 +425,23 @@ def selftest() -> int:
     check("an invitation that names no job number", read_mail(step), {"kind": "yes", "company": "Dune AI", "position": "Software Engineer", "ref": "", "subject": ""})
     sorry = "me , Re: Application: 2 Mechanical roles - Sam Lee (R&D Mechanical Engineer) , Dear Sam, Thank you for writing to us. Unfortunately, our client does not offer work pass sponsorship, so we are unable to proceed further"
     check("a refusal that answers an e-mail", read_mail(sorry)["kind"] + "|" + read_mail(sorry)["subject"], "no|2 Mechanical roles")
-    check("an automatic reply is no application", read_mail("Careers , Automatic reply: Application for AI Engineer \u2013 Sam Lee , Dear Applicant, Thank you for your interest. We have successfully received your application."), None)
+    kind_of = lambda text: (read_mail(text) or {}).get("kind")
+    check("an automatic reply is no answer", kind_of("Careers , Automatic reply: Application for AI Engineer \u2013 Sam Lee , Dear Applicant, Thank you for your interest. We have successfully received your application."), "auto")
+    check("a shortlist that may lead to an interview is no invitation", kind_of("Careers , Re: Application for AI Engineer \u2013 Sam Lee , Dear Applicant, our team will review all applications. If you are shortlisted, we will contact you for an interview."), "auto")
+    check("out of office", kind_of("Eli Tan , Out of Office Re: Application for Process Engineer \u2013 Sam Lee , Dear sender, I will be out of the office from 30 November and"), "auto")
+    away = "Eve Lim , Automatic reply: Application: NPI Engineer - Sam Lee (R&D Mechanical Engineer) , Hi, I am currently on leave and will be back on 8 December."
+    check("on leave", kind_of(away), "auto")
+    gone = "me , Re: Application: NPI Engineer - Sam Lee (R&D Mechanical Engineer) , Address not found Your message wasn't delivered to b@agency.example because the domain couldn't be found."
+    check("a mail that did not arrive", kind_of(gone), "bounced")
+    check("a mail that was blocked", kind_of("me , Application for QC Engineer \u2013 Sam Lee , Message blocked Your message to k@agency.example has been blocked. See technical details below"), "bounced")
+    check("a failed delivery of a postmaster", kind_of("me , postmaster 2 , Re: Application: NPI Engineer - Sam Lee (R&D Mechanical Engineer) , Delivery has failed to these recipients or groups: a@agency.example"), "bounced")
+    held = "me , Re: Application: 2 Mechanical roles - Sam Lee (R&D Mechanical Engineer) , Dear Sam, Thank you for checking in. Your profile is currently under review for our requirements. I will get in touch"
+    check("a person who has not decided", kind_of(held), "reply")
+    check("citizens only is a no", kind_of("me , Re: Application for Yield Engineer \u2013 Sam Lee , has attachment , Hi Sam, We need Singaporean for this role Best Regards"), "no")
+    check("locals only is a no", kind_of("me , Re: Application for Automation Manager \u2013 Sam Lee , Hi Sam, Sad to inform that we will not proceed your application as all the roles advertised are only open for Malaysia local"), "no")
+    check("not suitable is a no", kind_of("me , Re: Application: 3 Mechanical roles - Sam Lee (R&D Mechanical Engineer) , Hi Sam, we have reviewed your resume, unfortunately, we find its not suitable for our client's requirements"), "no")
+    dashed = "Thank you for applying to Borealis , has attachment , Dear Sam, We have received your application for the position of Senior Engineer - Area Manufacturing (Dry Etch) and are thrilled that you'd like to join Borealis! We are"
+    check("a position with a dash in a receipt is no subject of an e-mail", read_mail(dashed), {"kind": "sent", "company": "Borealis", "position": "Senior Engineer - Area Manufacturing (Dry Etch)", "ref": "", "subject": ""})
     check("a failed build is no refusal", read_mail("Sam Lee , [sam/repo] Run failed: tests - main (abc1234) , the interview step was unsuccessful"), None)
     check("a newsletter says nothing", read_mail("The Buffer Team , Your weekly report , Here is how your posts did"), None)
 
@@ -427,7 +474,15 @@ def selftest() -> int:
     check("a day to come is left out", len(collect({"sent_log": sent_log, "mail_seen": {"seen": {}}}, today=date(2026, 11, 3))["applications"]), 5)
     check("a source that cannot be read is named", collect({"sent_log": None, "mail_seen": None}, today=date(2026, 12, 7))["missing"], ["sent_log", "mail_seen"])
     check("no e-mail address leaves", [row for row in rows if "@" in json.dumps(row)], [])
-    check("the figures", figures(feed).split(":")[1].split(";")[0].strip(), "3 yes, 4 no, 0 other replies, 6 no answer")
+    check("the figures", figures(feed).split(":")[1].split(";")[0].strip(), "3 yes, 4 no, 0 replied without a decision, 0 not delivered, 6 no answer")
+    # What the sent log calls replied is no answer; what came back is read: the NPI mail to b@ did not arrive (the mail names the address), the refused mail keeps its no.
+    check("a delay is no bounce", kind_of("me , Re: Application: NPI Engineer - Sam Lee (R&D Mechanical Engineer) , Delivery incomplete There was a temporary problem while delivering your message to b@agency.example. Gmail will retry"), "auto")
+    more = collect({"sent_log": sent_log, "jobs_index": index, "mail_seen": {"seen": {gone: 1795400000, away: 1795450000, sorry: 1795500000}}}, today=date(2026, 12, 7))["applications"]
+    check("replies that are no yes and no no", sorted(f"{row['position']}|{row['answer']}" for row in more if row["answer"]),
+          ["Design Engineer (Tooling)|no", "Mechanical Engineer|no", "NPI Engineer|bounced"])
+    waiting = collect({"sent_log": sent_log, "jobs_index": index, "mail_seen": {"seen": {held: 1795700000}}}, today=date(2026, 12, 7))["applications"]
+    check("a person's reply with no decision", sorted(f"{row['position']}|{row['answer']}" for row in waiting if row["answer"]), ["Design Engineer (Tooling)|reply", "Mechanical Engineer|reply"])
+    check("replied in the sent log alone is no answer", [row["answer"] for row in collect({"sent_log": sent_log, "mail_seen": {"seen": {}}}, today=date(2026, 12, 7))["applications"]], [""] * 6)
     check("regions", [region_of("Singapore D22 Jurong, Tuas"), region_of("Johor"), region_of("Senai"), region_of("")], ["Singapore", "Johor", "Senai", ""])
     for failure in failures:
         print("FAILED", failure)
