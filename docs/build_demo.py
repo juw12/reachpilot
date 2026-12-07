@@ -381,6 +381,38 @@ DEMO = {
             "followups_enabled": True, "followup_after_days": 7, "max_per_day": 40, "report_to": "",
             "last_run": f"{TODAY} 09:12", "last_run_age_hours": 0.6, "bigtech_last_run": f"{TODAY} 08:00", "log_tail": [],
         },
+        "answers": {
+            "installed": True, "at": f"{TODAY} 09:00", "computer": "", "collected_here": True,
+            "total": 137, "email": 128, "portal": 9, "since": day(-36), "until": day(0),
+            "yes": 4, "no": 19, "reply": 3, "bounced": 5, "none": 106,
+            "first": {"total": 61, "yes": 2, "no": 9, "reply": 1, "bounced": 2, "none": 47},
+            "places": [
+                {"name": "Singapore", "total": 49, "yes": 2, "no": 8, "reply": 1, "bounced": 2, "none": 36},
+                {"name": "Penang", "total": 21, "yes": 1, "no": 3, "reply": 0, "bounced": 1, "none": 16},
+                {"name": "Malaysia", "total": 20, "yes": 0, "no": 3, "reply": 1, "bounced": 1, "none": 15},
+                {"name": "Thailand", "total": 15, "yes": 1, "no": 2, "reply": 0, "bounced": 1, "none": 11},
+                {"name": "Johor", "total": 12, "yes": 0, "no": 1, "reply": 0, "bounced": 0, "none": 11},
+                {"name": "Taiwan", "total": 9, "yes": 0, "no": 1, "reply": 1, "bounced": 0, "none": 7},
+                {"name": "Vietnam", "total": 6, "yes": 0, "no": 1, "reply": 0, "bounced": 0, "none": 5},
+                {"name": "Place not known", "total": 5, "yes": 0, "no": 0, "reply": 0, "bounced": 0, "none": 5},
+            ],
+            "families": [
+                {"name": "Mechanical / Design", "total": 41, "yes": 2, "no": 6, "reply": 1, "bounced": 2, "none": 30},
+                {"name": "NPI / Product", "total": 30, "yes": 1, "no": 5, "reply": 1, "bounced": 1, "none": 22},
+                {"name": "Process", "total": 22, "yes": 0, "no": 3, "reply": 0, "bounced": 1, "none": 18},
+                {"name": "Quality / Supplier", "total": 16, "yes": 1, "no": 2, "reply": 1, "bounced": 0, "none": 12},
+                {"name": "Manufacturing / Equipment", "total": 12, "yes": 0, "no": 2, "reply": 0, "bounced": 1, "none": 9},
+                {"name": "Test / Validation", "total": 8, "yes": 0, "no": 1, "reply": 0, "bounced": 0, "none": 7},
+                {"name": "R&D", "total": 5, "yes": 0, "no": 0, "reply": 0, "bounced": 0, "none": 5},
+                {"name": "Other", "total": 3, "yes": 0, "no": 0, "reply": 0, "bounced": 0, "none": 3},
+            ],
+            "answered": [
+                {"day": day(-1), "company": "Fabrikam Motion", "position": "Mechanical Design Engineer", "place": "Singapore", "answer": "yes"},
+                {"day": day(-3), "company": "Umbrella Medical", "position": "NPI Engineer", "place": "Penang", "answer": "yes"},
+                {"day": day(-4), "company": "Tailspin Devices", "position": "Quality Engineer", "place": "Malaysia", "answer": "reply"},
+                {"day": day(-9), "company": "Contoso Robotics", "position": "Mechanical Engineer", "place": "Singapore", "answer": "yes"},
+            ],
+        },
         "promote": {
             "installed": False,
             "planned": [

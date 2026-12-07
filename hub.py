@@ -529,6 +529,28 @@ def email_section() -> dict:
     return cached(f"email:{log_csv.stat().st_mtime}:{int(time.time() // 120)}", 60, build)
 
 
+# ------------------------------------------------------------------ what came back to the applications
+
+def answers_section() -> dict:
+    """How the applications were answered, for the card "What came back" on the two Job search pages: the rows
+    the bot is fed (appfeed.py), counted in all, by place and by kind of position.
+
+    The computer that reads the mail collects the rows every hour and has them. A computer that does not asks
+    for the copy that one writes (appfeed.fed), at most every 90 minutes; in between the card costs nothing.
+    Not set up (no rows here and no copy named): {"installed": False}."""
+    import appfeed
+
+    def build():
+        found = appfeed.fed()
+        if not found or not found["applications"]:
+            return {"installed": False}
+        read = appfeed.botfeed.parse_time(found.get("at"))
+        return {"installed": True, "at": read.strftime("%Y-%m-%d %H:%M") if read else "", "computer": found.get("computer") or "",
+                "collected_here": bool(found.get("collected_here")), **appfeed.card(found["applications"])}
+
+    return cached(f"answers:{int(time.time() // 300)}", 300, build)
+
+
 # ------------------------------------------------------------------ the inbox card (Email page)
 
 INBOX_PRIVATE = ROOT / "inbox_private.json"
@@ -2925,7 +2947,7 @@ def submissions_action(name: str) -> str:
 def build(linkedin_overview: dict | None) -> dict:
     tasks = task_status()
     sections = {}
-    for key, reader in (("jobs", jobs_section), ("email", email_section), ("promote", promote_section),
+    for key, reader in (("jobs", jobs_section), ("email", email_section), ("answers", answers_section), ("promote", promote_section),
                         ("channels", channels_section), ("podcast", podcast_section),
                         ("podcast_promotion", podcast_promotion_section), ("launch", launch_section),
                         ("patents", patents_section),
