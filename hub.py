@@ -2521,6 +2521,8 @@ def replies_todo(section: dict | None) -> list[dict]:
                 note += f" · Answer it on {item['platform']}"
             elif item["draft"]:
                 note += f" · Suggested answer: {item['draft']}"
+            else:  # nothing to send with one tap: said here, so the buttons under it (in the bot too) explain themselves
+                note += " · Needs your own words: Write my own sends them, Skip leaves it unanswered"
             # private: a message to me alone. A comment is public already (todoask.py asks before a private one goes to the bot).
             links.append({"label": f"{item['platform']} {'message' if item['kind'] == 'dm' else 'comment'} from @{item['author']}",
                           "url": item["url"], "note": note, "actions": buttons, "private": item["kind"] == "dm"})

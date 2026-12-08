@@ -1,4 +1,5 @@
-"""Asks me a question through the ReachPilot Telegram bot, with buttons: I answer with a tap, and type nothing.
+"""Asks me a question through the ReachPilot Telegram bot, with buttons: I answer with a tap, and type nothing
+(unless the question has a button for my own words, and I choose that one).
 
 A lane or an agent that cannot go on without my word hands the question to the bot, which asks it in my chat
 with one button for each choice. The button I tap comes back with the next feed.
@@ -7,6 +8,8 @@ with one button for each choice. The button I tap comes back with the next feed.
     python ask.py "..." --choice Yes --choice No --id reply-example-fab --wait 600
     python ask.py list           the questions kept here, and the answers that came
     python ask.py answer <id>    prints the word on the button I tapped (exit 3 when I did not tap yet)
+    python ask.py words <id>     prints the words I typed as the answer (exit 3 when I typed none)
+    python ask.py "..." --choice Skip --write "Write my own" --most 500     one more button, for words I type
     python ask.py drop <id>      takes a question back, or forgets one that is answered
     python ask.py sync           hands the bot the open questions now and takes the answers
     python ask.py selftest       offline checks
@@ -21,6 +24,18 @@ In a program:
 A program that acts on my tap can say what came of it: ask.ask(..., tells=True), and after the tap
 ask.tell(name, "Reply sent."). The line is added to the question's message in Telegram, without a sound
 (todoask.py does this for the buttons of the To do page).
+
+A question can take my own words too, for what no button can say (bots 0.62.0):
+
+    name = ask.ask("Bluesky message from @ana\n\nHello there", ["Skip"], id="dm-ana",
+                   write={"label": "Write my own", "ask": "Your answer to @ana on Bluesky", "most": 500, "at": 0},
+                   open={"label": "Open on Bluesky", "url": "https://bsky.app/messages/..."})
+    ask.answer_of(name)           # "Write my own" when I typed, "Skip" when I tapped that
+    ask.words_of(name)            # the words I typed, in one line; None when I tapped a button
+
+write is one more button, at the place "at" among the others. I tap it and type in the chat, or type as an
+answer to the question's message; words longer than "most" (1,000 at most) the bot refuses, it never cuts
+them. open is a button that opens an https address: where the thing can be read, or answered by hand.
 
 A question has one to six buttons, each of at most 28 characters; its words keep their lines and are cut after
 600 characters. An e-mail address, a path and anything that looks like a key are hidden before it leaves this
@@ -58,10 +73,14 @@ TEXT_MOST = 600
 CHOICE_MOST = 28
 ID_MOST = 24
 TOLD_MOST = 200         # what came of a tap, in one line
+WRITE_MOST = 1000       # the most characters my own words may have (ASKS.said in the bot)
+WRITE_ASK_MOST = 160    # the line that asks for them
+LINK_MOST = 300         # an address to open
+LINK = re.compile(r"https://[^\s\"<>\\]+$")
 KEPT_DAYS = 30          # an answer that nobody dropped is forgotten after this long
 WAIT_STEP = 20          # --wait asks the Worker this often, in seconds
 NO_ANSWER_YET = 3       # the exit code of "answer" and of --wait when I did not tap
-COMMANDS = ("list", "answer", "drop", "sync", "selftest")
+COMMANDS = ("list", "answer", "words", "drop", "sync", "selftest")
 
 
 # ---------------------------------------------------------------- a question, made safe to send
@@ -110,8 +129,40 @@ def clean_id(name: object) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:ID_MOST].rstrip("-")
 
 
-def made(text: object, choices, id: object = None) -> dict:
-    """A question as it is kept and sent: {"id", "text", "choices"}. ValueError says what is wrong with it."""
+def made_write(write: object, buttons: list[str]) -> dict:
+    """The button for my own words, as the bot keeps it: {"label", "ask", "most", "at"}."""
+    if not isinstance(write, dict):
+        raise ValueError("write is {\"label\": the word on the button, \"most\": how many characters my words may have}")
+    label = clean_choice(write.get("label"))
+    if not label:
+        raise ValueError("the button for my own words needs a word (\"label\")")
+    if units(label) > CHOICE_MOST:
+        raise ValueError(f"the button \"{label}\" is longer than {CHOICE_MOST} characters")
+    if label.lower() in [button.lower() for button in buttons]:
+        raise ValueError(f"the button \"{label}\" is there twice: the one for my own words needs a word of its own")
+    most, at = write.get("most"), write.get("at")
+    if not isinstance(most, int) or isinstance(most, bool) or not 1 <= most <= WRITE_MOST:
+        raise ValueError(f"\"most\" is how many characters my words may have: 1 to {WRITE_MOST}")
+    line = clean_choice(write.get("ask"))
+    return {"label": label, "ask": line if units(line) <= WRITE_ASK_MOST else cut(line, WRITE_ASK_MOST),
+            "most": most, "at": at if isinstance(at, int) and not isinstance(at, bool) and 0 <= at <= len(buttons) else len(buttons)}
+
+
+def made_open(open: object) -> dict:
+    """The button that opens an address: {"label", "url"}. https only, and nothing in it that stays on this computer."""
+    if not isinstance(open, dict):
+        raise ValueError("open is {\"label\": the word on the button, \"url\": an https address}")
+    label, url = clean_choice(open.get("label")), str(open.get("url") or "").strip()
+    if not label or units(label) > CHOICE_MOST:
+        raise ValueError(f"the button that opens an address needs a word of at most {CHOICE_MOST} characters")
+    if len(url) > LINK_MOST or not LINK.match(url) or hidden(url) != url:
+        raise ValueError("the address to open is an https address of at most 300 characters, with no e-mail address, path or key in it")
+    return {"label": label, "url": url}
+
+
+def made(text: object, choices, id: object = None, write: object = None, open: object = None) -> dict:
+    """A question as it is kept and sent: {"id", "text", "choices"}, with "write" (a button for my own words) and
+    "open" (a button that opens an address) when it has them. ValueError says what is wrong with it."""
     words = clean_text(text)
     if not words:
         raise ValueError("a question needs words")
@@ -133,13 +184,20 @@ def made(text: object, choices, id: object = None) -> dict:
         name = clean_id(id)
         if not name:
             raise ValueError("an id is made of letters, digits and -")
-    return {"id": name, "text": words, "choices": buttons}
+    return {"id": name, "text": words, "choices": buttons,
+            **({"write": made_write(write, buttons)} if write is not None else {}), **({"open": made_open(open)} if open is not None else {})}
+
+
+def extras(one: dict) -> dict:
+    """What a question has beyond its words and buttons."""
+    return {key: one[key] for key in ("write", "open") if isinstance(one.get(key), dict)}
 
 
 # ---------------------------------------------------------------- what is kept on this computer
 
 def read(file: Path = ASKS_FILE) -> list[dict]:
-    """The questions kept here: [{"id", "text", "choices", "asked", "answer": None or {"choice", "text", "at", "got"}}]."""
+    """The questions kept here: [{"id", "text", "choices", "asked", "answer": None or {"choice", "text", "at", "got"}}].
+    An answer in my own words has "said" too: the words, in one line."""
     found = botfeed.read_json(file, {})
     asks = found.get("asks") if isinstance(found, dict) else None
     return [one for one in asks if isinstance(one, dict) and one.get("id") and one.get("text") and isinstance(one.get("choices"), list)] if isinstance(asks, list) else []
@@ -164,7 +222,7 @@ def listed(file: Path = ASKS_FILE) -> list[dict]:
     """What the bot is handed: the questions without an answer. One that is answered here is not named any
     more, which tells the bot that this computer has the answer for good. A question that tells what came of
     the tap (tells=True) is named until tell() was called, so the bot still knows the message to add the line to."""
-    return [{"id": one["id"], "text": one["text"], "choices": one["choices"]} for one in read(file)
+    return [{"id": one["id"], "text": one["text"], "choices": one["choices"], **extras(one)} for one in read(file)
             if not one.get("answer") or (one.get("tells") and "told" not in one)]
 
 
@@ -173,14 +231,17 @@ def open_count(file: Path = ASKS_FILE) -> int:
     return sum(1 for one in read(file) if not one.get("answer"))
 
 
-def ask(text: object, choices, id: object = None, file: Path = ASKS_FILE, now: datetime | None = None, tells: bool = False) -> str:
+def ask(text: object, choices, id: object = None, file: Path = ASKS_FILE, now: datetime | None = None, tells: bool = False,
+        write: object = None, open: object = None) -> str:
     """Keeps a question for the bot. -> its id. Nothing is sent: sync() does that, or the next feed.
     The same question again (id, words, buttons) changes nothing, and its answer stays.
-    tells: the program will say what came of my tap with tell(); it has to, also when there is nothing to say."""
-    wanted = made(text, choices, id)
+    tells: the program will say what came of my tap with tell(); it has to, also when there is nothing to say.
+    write: one more button, for my own words (see the top of this file); words_of() reads them.
+    open: a button that opens an https address."""
+    wanted = made(text, choices, id, write, open)
     asks = read(file)
     same = next((one for one in asks if one["id"] == wanted["id"]), None)
-    if same and same["text"] == wanted["text"] and same["choices"] == wanted["choices"]:
+    if same and same["text"] == wanted["text"] and same["choices"] == wanted["choices"] and extras(same) == extras(wanted):
         return same["id"]
     rest = [one for one in asks if one["id"] != wanted["id"]]
     if sum(1 for one in rest if not one.get("answer")) >= OPEN_MOST:
@@ -197,6 +258,14 @@ def answer_of(id: object, file: Path = ASKS_FILE) -> str | None:
     name = clean_id(id)
     found = next((one for one in read(file) if one["id"] == name), None)
     return str(found["answer"]["text"]) if found and found.get("answer") else None
+
+
+def words_of(id: object, file: Path = ASKS_FILE) -> str | None:
+    """The words I typed as the answer, in one line; None when I tapped a button, or did not answer yet."""
+    name = clean_id(id)
+    found = next((one for one in read(file) if one["id"] == name), None)
+    said = (found.get("answer") or {}).get("said") if found else None
+    return said if isinstance(said, str) and said else None
 
 
 def tell(id: object, text: object = "", file: Path = ASKS_FILE, now: datetime | None = None) -> bool:
@@ -282,11 +351,17 @@ def took(status: int, said: str, file: Path = ASKS_FILE, now: datetime | None = 
             continue
         kept = next((ask_ for ask_ in asks if ask_["id"] == one.get("id") and not ask_.get("answer")), None)
         choice = one.get("choice")
-        if kept is None or not isinstance(choice, int) or isinstance(choice, bool) or not 0 <= choice < len(kept["choices"]):
+        if kept is None or not isinstance(choice, int) or isinstance(choice, bool):
             continue
-        kept["answer"] = {"choice": choice, "text": kept["choices"][choice], "at": str(one.get("at") or "")[:40],
+        # My own words: the number after the last button, and the words with it. Without words it is no answer.
+        said = " ".join(one["said"].split()) if isinstance(one.get("said"), str) else ""
+        typed = isinstance(kept.get("write"), dict) and choice == len(kept["choices"]) and bool(said)
+        if not typed and not 0 <= choice < len(kept["choices"]):
+            continue
+        word = kept["write"]["label"] if typed else kept["choices"][choice]
+        kept["answer"] = {"choice": choice, "text": word, **({"said": said} if typed else {}), "at": str(one.get("at") or "")[:40],
                           "got": botfeed.local_iso(now or datetime.now())}
-        result["new"].append({"id": kept["id"], "text": kept["choices"][choice]})
+        result["new"].append({"id": kept["id"], "text": word})  # the word on the button; my words stay out of the log
     if result["new"] or changed:
         keep(asks, file, now)
     return result
@@ -333,7 +408,11 @@ def show(file: Path = ASKS_FILE) -> str:
     for one in asks:
         answer = one.get("answer")
         state = f"answered: {answer['text']} ({str(answer.get('got', ''))[:16].replace('T', ' ')})" if answer else "open since " + str(one.get("asked", ""))[:16].replace("T", " ")
-        lines.append(f"{one['id']}  [{' | '.join(one['choices'])}]  {state}\n    " + one["text"].replace("\n", "\n    "))
+        buttons = list(one["choices"])
+        if isinstance(one.get("write"), dict):
+            buttons.insert(one["write"].get("at", len(buttons)), one["write"]["label"] + " (typed)")
+        lines.append(f"{one['id']}  [{' | '.join(buttons)}]  {state}\n    " + one["text"].replace("\n", "\n    ")
+                     + (f"\n    my words: {answer['said']}" if answer and answer.get("said") else ""))
     return "\n".join(lines)
 
 
@@ -359,7 +438,7 @@ def main(words: list[str]) -> int:
         result = sync()
         print(said_of(result))
         return 0 if result["ok"] else 1
-    if command in ("answer", "drop"):
+    if command in ("answer", "words", "drop"):
         if len(words) != 2:
             print(f"python ask.py {command} <id>")
             return 2
@@ -371,16 +450,16 @@ def main(words: list[str]) -> int:
             return 0 if dropped else 1
         if answer_of(words[1]) is None:
             sync()
-        word = answer_of(words[1])
+        word = answer_of(words[1]) if command == "answer" else words_of(words[1])
         if word is None:
             return NO_ANSWER_YET
         print(word)
         return 0
-    choices, name, wait, text = [], None, 0, []
+    choices, name, wait, text, write, most = [], None, 0, [], None, 500
     rest = list(words)
     while rest:
         word = rest.pop(0)
-        if word in ("--choice", "--id", "--wait"):
+        if word in ("--choice", "--id", "--wait", "--write", "--most"):
             if not rest:
                 print(f"{word} needs a value")
                 return 2
@@ -389,18 +468,22 @@ def main(words: list[str]) -> int:
                 choices.append(value)
             elif word == "--id":
                 name = value
+            elif word == "--write":
+                write = value
             elif not value.isdigit():
-                print("--wait needs a number of seconds")
+                print(f"{word} needs a number" + (" of seconds" if word == "--wait" else " of characters"))
                 return 2
+            elif word == "--most":
+                most = int(value)
             else:
                 wait = int(value)
         elif word.startswith("--"):
-            print(f"{word} is not known (--choice, --id, --wait)")
+            print(f"{word} is not known (--choice, --id, --wait, --write, --most)")
             return 2
         else:
             text.append(word)
     try:
-        name = ask(" ".join(text), choices, name)
+        name = ask(" ".join(text), choices, name, write=None if write is None else {"label": write, "most": most})
     except ValueError as problem:
         print(f"not asked: {problem}")
         return 2
@@ -413,6 +496,8 @@ def main(words: list[str]) -> int:
     word = answer_of(name)
     if word is not None:
         print(word)
+        if words_of(name) is not None:  # my own words, on a line of their own
+            print(words_of(name))
         return 0
     if not result["ok"]:
         return 1
@@ -543,6 +628,50 @@ def selftest() -> int:
         ask("Send it? (a third time)", ["Send", "Skip"], "say", file, noon, tells=True)
         ask("Send it? (a fourth time)", ["Send", "Skip"], "say", file, noon, tells=True)
         check("asked anew twice: the line is not lost", to_tell(file), [{"id": "say", "text": "Left unanswered."}])
+    # My own words (write) and an address to open (open): bots 0.62.0.
+    write = {"label": " Write my own ", "ask": "Your  answer to @ana\non Bluesky", "most": 300, "at": 0}
+    link = {"label": "Open on Bluesky", "url": " https://bsky.app/profile/ana/post/3k "}
+    words = "A message from @ana\n\nHello there"
+    kept_write = {"label": "Write my own", "ask": "Your answer to @ana on Bluesky", "most": 300, "at": 0}
+    kept_link = {"label": "Open on Bluesky", "url": "https://bsky.app/profile/ana/post/3k"}
+    typed = made(words, ["Skip"], "dm", write, link)
+    check("a question that takes my own words, and one that can be opened", [typed.get("write"), typed.get("open"), sorted(made("A?", ["Yes"]))], [kept_write, kept_link, ["choices", "id", "text"]])
+    check("the button stands last when no place is named, and its line is cut",
+          [made("A?", ["Send", "Skip"], "x", {"label": "Write", "most": 10})["write"]["at"], made("A?", ["Skip"], "x", {"label": "Write", "most": 10, "at": 5})["write"]["at"],
+           units(made("A?", ["Skip"], "x", {"label": "Write", "most": 10, "ask": "a" * 300})["write"]["ask"])], [2, 1, WRITE_ASK_MOST])
+
+    def refused_more(write=None, open=None) -> str:
+        try:
+            made("A?", ["Skip"], "x", write, open)
+        except ValueError as problem:
+            return str(problem)[:26]
+        return ""
+
+    check("what is refused of them",
+          [refused_more({"label": "skip", "most": 10}), refused_more({"label": "", "most": 10}), refused_more({"label": "x" * 29, "most": 10}), refused_more({"label": "Write", "most": 0}),
+           refused_more({"label": "Write", "most": WRITE_MOST + 1}), refused_more({"label": "Write", "most": True}), refused_more("Write"),
+           refused_more(open={"label": "Open", "url": "http://example.com"}), refused_more(open={"label": "Open", "url": "https://example.com/?to=ken@example.com"}),
+           refused_more(open={"label": "Open", "url": "https://example.com/a b"}), refused_more(open={"label": "", "url": "https://example.com"}), refused_more(open="https://example.com"),
+           refused_more({"label": "Write", "most": WRITE_MOST}, {"label": "Open", "url": "https://example.com/a"})],
+          ["the button \"skip\" is there", "the button for my own word", "the button \"xxxxxxxxxxxxxx", "\"most\" is how many charact", "\"most\" is how many charact", "\"most\" is how many charact", "write is {\"label\": the wor",
+           "the address to open is an ", "the address to open is an ", "the address to open is an ", "the button that opens an a", "open is {\"label\": the word", ""])
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder) / "asks.json"
+        ask(words, ["Skip", "Later"], "dm", file, noon, tells=True, write=write, open=link)
+        check("the bot is handed the button for my words and the address", listed(file), [{"id": "dm", "text": words, "choices": ["Skip", "Later"], "write": kept_write, "open": kept_link}])
+        check("asked again with them: one question still", [ask(words, ["Skip", "Later"], "dm", file, noon, tells=True, write=write, open=link), len(read(file))], ["dm", 1])
+        check("words that are none, or for a button that is not there, are no answer",
+              took(200, json.dumps({"asks": 1, "asked": 0, "answers": [{"id": "dm", "choice": 2}, {"id": "dm", "choice": 2, "said": "  "}, {"id": "dm", "choice": 2, "said": 5}, {"id": "dm", "choice": 3, "said": "Hi"}]}), file, noon)["new"], [])
+        got = took(200, json.dumps({"asks": 1, "asked": 0, "answers": [{"id": "dm", "choice": 2, "text": "Something else", "said": " Hi Ana,\n thanks! ", "at": "2026-12-08T15:00:00.000Z"}]}), file, noon)
+        check("my own words are the answer, in one line", [got["new"], answer_of("dm", file), words_of("dm", file), read(file)[0]["answer"]["choice"]], [[{"id": "dm", "text": "Write my own"}], "Write my own", "Hi Ana, thanks!", 2])
+        check("the question is named until it told what came of them", [one["id"] for one in listed(file)], ["dm"])
+        check("the list shows the button and the words", ["[Write my own (typed) | Skip | Later]" in show(file), "my words: Hi Ana, thanks!" in show(file)], [True, True])
+        ask("Plain?", ["Yes", "No"], "plain", file, noon)
+        took(200, json.dumps({"asks": 2, "asked": 0, "answers": [{"id": "plain", "choice": 2, "said": "Maybe"}]}), file, noon)
+        check("a question without that button takes no words", [answer_of("plain", file), words_of("plain", file)], [None, None])
+        took(200, json.dumps({"asks": 2, "asked": 0, "answers": [{"id": "plain", "choice": 0, "said": "Maybe"}]}), file, noon)
+        check("a tap has no words", [answer_of("plain", file), words_of("plain", file), words_of("never-asked", file)], ["Yes", None, None])
+        check("the same id without the button is another question", [ask(words, ["Skip", "Later"], "dm", file, noon, tells=True), answer_of("dm", file), "write" in listed(file)[0]], ["dm", None, False])
     for failure in failures:
         print("FAILED " + failure)
     print("ask selftest: " + ("all checks passed" if not failures else f"{len(failures)} failed"))

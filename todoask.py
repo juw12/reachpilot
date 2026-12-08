@@ -18,7 +18,11 @@ takes its questions back.
 What comes, and what does not:
 
 - Only a button that needs nothing on this computer's screen (hub.phone_allowed). One that opens a window, a
-  file or a sign-in stays in the app, and so does one that wants typed words (Write my own).
+  file or a sign-in stays in the app.
+- A button that wants my own words (Write my own) comes too: I tap it and type the answer in the chat, or type
+  it as an answer to the question's message, and it runs here with those words. Without it a message nobody
+  suggested an answer for came with "Skip" and "Ask me tomorrow" alone, and there was nothing to answer it with.
+- Where the item has an address (the comment on Dev.to, the message on Bluesky), a button opens it.
 - The words of a mail that waits for a Gmail answer never leave this computer.
 - A direct message to me, and what a mail in the inbox is about, are another person's private words. They come
   only after I said so, once, to a question the bot asks when the first of them waits. A public comment and
@@ -56,6 +60,8 @@ STATE_FILE = botfeed.PRIVATE / "todo_asks.json"
 LOCK_FILE = botfeed.PRIVATE / "todo_asks.lock"
 OPEN_MOST = 6                           # of the 12 questions a computer may have open; the rest is for agents and lanes
 LATER = "Ask me tomorrow"
+WRITE = "Write my own"                  # the word on the button for my own words, when the item's own cannot stand there
+NO_WORDS = "No words came with it. Nothing was done."
 AGAIN_AFTER = timedelta(hours=20)       # "tomorrow": the question comes again when its item is still there
 LOOK_EVERY = timedelta(minutes=30)      # the task of its own reads the To do page this often; a tap is acted on at every round
 FEED_GAP = timedelta(minutes=9)         # a feed starts no round when one ran this short a time ago
@@ -102,25 +108,64 @@ def buttons_of(pairs: list[tuple[str, str]]) -> tuple[list[str], dict, list[str]
     return (choices + [LATER] if len(choices) < ask.CHOICES_MOST else choices), names, lines
 
 
+def wants_words(button: dict) -> bool:
+    """A button that asks for my own words: its name ends in | and the words follow it (replies:say:<key>|<words>),
+    as the dashboard sends them."""
+    most = button.get("most")
+    return bool(button.get("ask")) and button["name"].endswith("|") and isinstance(most, int) and not isinstance(most, bool) and most >= 1
+
+
+def write_of(button: dict, at: int, choices: list[str]) -> dict | None:
+    """What the bot is told of that button (ask.py: write). None when it cannot have a word of its own."""
+    taken = [choice.lower() for choice in choices]
+    for label in (ask.clean_choice(button.get("label")), WRITE):
+        if label and ask.units(label) <= ask.CHOICE_MOST and label.lower() not in taken:
+            return {"label": label, "ask": str(button.get("ask") or ""), "most": min(button["most"], ask.WRITE_MOST), "at": min(at, len(choices))}
+    return None
+
+
+def open_of(url: object) -> dict | None:
+    """A button that opens the item where it is: the word on it names the site. None for what is no https address."""
+    address = str(url or "").strip()
+    if not address.startswith("https://"):
+        return None
+    host = address[8:].split("/")[0].split("?")[0].removeprefix("www.")
+    label = f"Open {host}"
+    return {"label": label if host and ask.units(label) <= ask.CHOICE_MOST else "Open it", "url": address}
+
+
 def questions(todo: list, allowed) -> list[dict]:
     """What the To do page can ask through the bot, the urgent first:
-    [{"id", "text", "choices", "names": {word on a button: the action it runs}, "about", "private"}]."""
+    [{"id", "text", "choices", "names": {word on a button: the action it runs}, "about", "private"}], and where
+    the item has them "write" (the button for my own words, as ask.py takes it) with "typed" ({"word": the word
+    on that button, "name": the action my words are added to}), and "open" (a button that opens the item)."""
     found, seen = [], set()
 
-    def add(pairs, head, body, private, must_fit):
+    def add(pairs, head, body, private, must_fit, words=None, url=None):
         pairs = [(label, name) for label, name in pairs][: ask.CHOICES_MOST]
         choices, names, lines = buttons_of(pairs)
         text = "\n\n".join(part for part in (head, body, "\n".join(lines)) if part)
-        name = ident([action for _, action in pairs])
+        at, button = words or (0, None)
+        write = write_of(button, at, choices) if button else None
+        if not pairs and not write:
+            return
+        name = ident([action for _, action in pairs] + ([button["name"]] if write else []))
         if name in seen or (must_fit and not ask.whole(text)):
             return
-        try:
-            made = ask.made(text, choices, name)
-        except ValueError:
+        made = None
+        # An address the bot would not take (something in it stays here) costs the button that opens it, not the question.
+        for link in (open_of(url), None):
+            try:
+                made = ask.made(text, choices, name, write, link)
+                break
+            except ValueError:
+                continue
+        if made is None:
             return
         seen.add(name)
         found.append({"id": made["id"], "text": made["text"], "choices": made["choices"], "names": names,
-                      "about": botfeed.tidy(head, 90), "private": private})
+                      "about": botfeed.tidy(head, 90), "private": private, **ask.extras(made),
+                      **({"typed": {"word": made["write"]["label"], "name": button["name"]}} if write else {})})
 
     items = [item for item in todo or [] if isinstance(item, dict)]
     for item in sorted(items, key=lambda item: item.get("priority") if isinstance(item.get("priority"), int) else 9):
@@ -132,11 +177,15 @@ def questions(todo: list, allowed) -> list[dict]:
         for link in item.get("links") or []:
             if not isinstance(link, dict) or link.get("mail"):  # the words of a mail stay on this computer
                 continue
-            pairs = [(str(button.get("label") or ""), button["name"]) for button in link.get("actions") or []
-                     if isinstance(button, dict) and isinstance(button.get("name"), str) and not button.get("ask") and allowed(button["name"])]
-            if pairs:
+            buttons = [button for button in link.get("actions") or []
+                       if isinstance(button, dict) and isinstance(button.get("name"), str) and allowed(button["name"])]
+            pairs = [(str(button.get("label") or ""), button["name"]) for button in buttons if not button.get("ask")]
+            # The first button that wants my own words, and how many of the others stand before it.
+            words = next(((sum(1 for before in buttons[:place] if not before.get("ask")), button)
+                          for place, button in enumerate(buttons) if wants_words(button)), None)
+            if pairs or words:
                 add(pairs, f"{module} \u00b7 {link.get('label') or title}", str(link.get("note") or "").replace(" \u00b7 ", "\n"),
-                    bool(link.get("private")), True)
+                    bool(link.get("private")), True, words, link.get("url"))
     return found
 
 
@@ -226,6 +275,14 @@ def act(state: dict, offered: set, run, now: datetime, asks_file: Path, keep_sta
             continue
         changed = True
         action = entry["names"].get(word)
+        typed = entry.get("typed") if isinstance(entry.get("typed"), dict) else {}
+        said = ""
+        if typed and word == typed.get("word") and action is None:  # my own words: they are added to the button's name
+            action, said = str(typed.get("name") or ""), ask.words_of(name, asks_file) or ""
+            if not said:
+                entry["ran"] = {"at": stamp, "name": action, "code": 1, "line": NO_WORDS}
+                ask.tell(name, NO_WORDS, asks_file, now)
+                continue
         if action is None:  # "Ask me tomorrow"
             entry["ran"] = {"at": stamp, "name": "", "code": 0, "line": ""}
             ask.tell(name, "", asks_file, now)
@@ -238,7 +295,7 @@ def act(state: dict, offered: set, run, now: datetime, asks_file: Path, keep_sta
         entry["ran"] = {"at": stamp, "name": action, "code": None, "line": ""}
         keep_state()  # before the action: whatever happens now, this tap does not run a second time
         try:
-            code, line = run([action])
+            code, line = run([action + said])  # what was typed is kept with the answer (asks.json), not here
         except Exception as problem:  # phone_action.main catches what the action raises; this is for anything else
             code, line = 1, f"{type(problem).__name__}: {problem}"
         line = " ".join(str(line or "").split())
@@ -285,7 +342,7 @@ def a_round(todo: list, allowed, run, sync, now: datetime | None = None, state_f
     state = load(state_file)
     sync()  # the taps that came since the last feed
     wanted = questions(todo, allowed)
-    offered = {action for question in wanted for action in question["names"].values()}
+    offered = {action for question in wanted for action in [*question["names"].values(), *([question["typed"]["name"]] if question.get("typed") else [])]}
     before = sum(1 for entry in state["asks"].values() if entry.get("ran"))
     changed = act(state, offered, run, now, asks_file, lambda: save(state, state_file), log)
     result = {"ran": sum(1 for entry in state["asks"].values() if entry.get("ran")) - before, "asked": 0, "back": 0, "held": 0, "left": 0}
@@ -338,12 +395,13 @@ def a_round(todo: list, allowed, run, sync, now: datetime | None = None, state_f
             result["left"] += 1
             continue
         try:
-            ask.ask(text, question["choices"], question["id"], asks_file, now, tells=True)
+            ask.ask(text, question["choices"], question["id"], asks_file, now, tells=True, write=question.get("write"), open=question.get("open"))
         except ValueError:  # 12 questions of this computer are open already
             result["left"] += 1
             continue
         state["asks"][question["id"]] = {"names": question["names"], "about": question["about"], "ran": None,
-                                         "failed": int((entry or {}).get("failed") or 0), "missing": 0}
+                                         "failed": int((entry or {}).get("failed") or 0), "missing": 0,
+                                         **({"typed": question["typed"]} if question.get("typed") else {})}
         waiting += 1
         result["asked"] += 1
         changed = True
@@ -460,7 +518,12 @@ def show() -> int:
     said = load().get("private_words") or "not asked yet"
     print(f"{len(todo)} items on the To do page, {len(wanted)} can be asked through the bot (private words: {said})")
     for question in wanted:
-        print(f"\n{question['id']}  [{' | '.join(question['choices'])}]{'  (private words)' if question['private'] else ''}")
+        buttons = list(question["choices"])
+        if question.get("write"):
+            buttons.insert(question["write"]["at"], question["write"]["label"] + " (typed)")
+        if question.get("open"):
+            buttons.append(question["open"]["label"] + " (a link)")
+        print(f"\n{question['id']}  [{' | '.join(buttons)}]{'  (private words)' if question['private'] else ''}")
         print("    " + question["text"].replace("\n", "\n    "))
     return 0
 
@@ -507,6 +570,9 @@ def selftest() -> int:
                             {"name": f"replies:say:{key}|", "label": "Write my own", "ask": "Your answer", "most": 300},
                             {"name": f"replies:skip:{key}", "label": "Skip"}]}
 
+    def of_comment(key: str) -> str:
+        return ident([f"replies:send:{key}", f"replies:say:{key}|", f"replies:skip:{key}"])
+
     def page(*links, count: int = 3, paused: bool = True, extra: list | None = None) -> list:
         items = [
             {"priority": 3, "module": "Platforms", "title": "Connect Bluesky", "detail": "About 2 minutes.", "action": "channels_setup", "action_label": "Connect platforms", "links": []},
@@ -521,7 +587,7 @@ def selftest() -> int:
         return items + (extra or [])
 
     asked = questions(page(comment("k1"), comment("k2", private=True)), allowed)
-    check("a button that needs the screen, a typed answer and a mail do not come",
+    check("a button that needs the screen and a mail do not come",
           [(one["about"], one["choices"], one["private"]) for one in asked],
           [("LinkedIn \u00b7 LinkedIn posting is paused", ["Resume posting", LATER], False),
            ("Replies \u00b7 Bluesky comment from @ana", ["Send", "Skip", LATER], False),
@@ -529,7 +595,40 @@ def selftest() -> int:
     check("the words of a question", asked[1]["text"], "Replies \u00b7 Bluesky comment from @ana\n\nHow do I install it?\nSuggested answer: Thank you, that helps.")
     check("each button knows its action", [asked[0]["names"], asked[1]["names"]],
           [{"Resume posting": "linkedin_toggle_pause"}, {"Send": "replies:send:k1", "Skip": "replies:skip:k1"}])
-    check("the id is made of the buttons, not of the title", [questions(page(comment("k1"), count=4), allowed)[1]["id"] == asked[1]["id"], asked[1]["id"] == ident(["replies:skip:k1", "replies:send:k1"]),
+    check("the button for my own words comes as one that takes typed words, at its place, and the item can be opened",
+          [asked[1].get("write"), asked[1].get("typed"), asked[1].get("open"), "write" in asked[0], "open" in asked[0]],
+          [{"label": "Write my own", "ask": "Your answer", "most": 300, "at": 1}, {"word": "Write my own", "name": "replies:say:k1|"},
+           {"label": "Open example.com", "url": "https://example.com/k1"}, False, False])
+
+    def direct(*actions, url: str = "https://www.bsky.app/messages/abc", mail: bool = False) -> list:
+        return [{"priority": 2, "module": "Replies", "title": "1 message waits", "detail": "", "action": None, "links": [
+            {"label": "Bluesky message from @ana", "url": url, "note": "Hello there \u00b7 Needs your own words: Write my own sends them, Skip leaves it unanswered",
+             "mail": mail, "actions": list(actions)}]}]
+
+    say = {"name": "replies:say:k4|", "label": "Write my own", "ask": "Your answer to @ana on Bluesky (up to 500 characters)", "most": 500}
+    skip = {"name": "replies:skip:k4", "label": "Skip"}
+    bare = questions(direct(say, skip), allowed)[0]
+    check("a message nobody suggested an answer for can be answered: my own words, or Skip",
+          [bare["choices"], bare["write"], bare["names"], bare["typed"], bare["open"], bare["text"].splitlines()[-1], bare["id"] == ident(["replies:say:k4|", "replies:skip:k4"])],
+          [["Skip", LATER], {"label": "Write my own", "ask": say["ask"], "most": 500, "at": 0}, {"Skip": "replies:skip:k4"}, {"word": "Write my own", "name": "replies:say:k4|"},
+           {"label": "Open bsky.app", "url": "https://www.bsky.app/messages/abc"}, "Needs your own words: Write my own sends them, Skip leaves it unanswered", True])
+    alone = questions(direct(say), allowed)[0]
+    check("a button for my own words alone is a question too", [alone["choices"], alone["write"]["at"], alone["names"]], [[LATER], 0, {}])
+    check("what it cannot be", [
+        [one.get("write") for one in questions(direct({**say, "name": "gmail:say:k4|"}, skip), allowed)],            # not a button for the phone
+        [one.get("write") for one in questions(direct({**say, "name": "replies:say:k4"}, skip), allowed)],             # its name takes no words
+        [one.get("write") for one in questions(direct({**say, "most": 0}, skip), allowed)],                            # no number of characters
+        questions(direct({**say, "name": "gmail:say:k4|"}), allowed), questions(direct(say, skip, mail=True), allowed)],  # nothing left to ask; a mail
+        [[None], [None], [None], [], []])
+    check("a word that is taken, or too long for a button, becomes Write my own; six other buttons leave it its place",
+          [questions(direct({**say, "label": "skip"}, skip), allowed)[0]["write"]["label"], questions(direct({**say, "label": "Write an answer of my own to this person"}, skip), allowed)[0]["write"]["label"],
+           questions(direct({**say, "label": LATER}, skip), allowed)[0]["write"]["label"], questions(direct({**say, "most": 5000}, skip), allowed)[0]["write"]["most"],
+           questions(direct(*[{"name": f"inbox:answer:k:{number}", "label": f"Choice {number}"} for number in range(6)], say), allowed)[0]["write"]["at"]],
+          [WRITE, WRITE, WRITE, ask.WRITE_MOST, 6])
+    check("an address that is none, or holds what stays here, costs the button that opens it and not the question",
+          [[one.get("open") for one in questions(direct(say, skip, url=url), allowed)] for url in ("", "http://example.com/a", "https://mail.example.com/?from=ken@example.com", "https://" + "a" * 40 + ".example.com/x")],
+          [[None], [None], [None], [{"label": "Open it", "url": "https://" + "a" * 40 + ".example.com/x"}]])
+    check("the id is made of the buttons, not of the title", [questions(page(comment("k1"), count=4), allowed)[1]["id"] == asked[1]["id"], asked[1]["id"] == of_comment("k1"),
                                                               asked[1]["id"] != asked[2]["id"], len(asked[1]["id"]) <= ask.ID_MOST], [True, True, True, True])
     check("another person's words that do not fit whole stay in the app", [one["about"] for one in questions(page(comment("k1", draft="word " * 130), paused=False), allowed)], [])
     long_own = questions(page(paused=False, extra=[{"priority": 1, "module": "Jobs", "title": "Today's job search failed", "detail": "It retries. " * 80,
@@ -561,11 +660,14 @@ def selftest() -> int:
             handed back once here, and is not there for a question that is asked anew under the same id."""
             synced.append({"asks": [one["id"] for one in ask.listed(asks_file)], "told": ask.to_tell(asks_file)})
             answers = []
-            for name, word in list(taps):
+            for tap in list(taps):
+                name, word, said = (*tap, "")[:3]  # (id, the word on the button), and what I typed when it is the one for my words
                 found = next((one for one in ask.read(asks_file) if one["id"] == name), None)
                 if found and word in found["choices"]:
                     answers.append({"id": name, "choice": found["choices"].index(word)})
-                taps.remove((name, word))
+                elif found and said and (found.get("write") or {}).get("label") == word:
+                    answers.append({"id": name, "choice": len(found["choices"]), "text": word, "said": said})
+                taps.remove(tap)
             ask.took(200, json.dumps({"asks": 0, "asked": 0, "answers": answers, "told": len(synced[-1]["told"])}), asks_file, clock["now"])
 
         def go(todo, when=noon):
@@ -573,7 +675,7 @@ def selftest() -> int:
             return a_round(todo, allowed, do, sync, when, state_file, asks_file, logged.append)
 
         first = go(page(comment("k1"), comment("k2", private=True)))
-        reply, pause = ident(["replies:send:k1", "replies:skip:k1"]), ident(["linkedin_toggle_pause"])
+        reply, pause = of_comment("k1"), ident(["linkedin_toggle_pause"])
         check("the first round asks, and holds the private one until I said so",
               [first, sorted(one["id"] for one in ask.read(asks_file)) == sorted([reply, pause, WORDS_ID]), ran],
               [{"ran": 0, "asked": 2, "back": 0, "held": 1, "left": 0}, True, []])
@@ -594,7 +696,7 @@ def selftest() -> int:
 
         taps.append((WORDS_ID, WORDS_YES))
         yes = go(page(comment("k2", private=True)))
-        message = ident(["replies:send:k2", "replies:skip:k2"])
+        message = of_comment("k2")
         check("after my yes the private one is asked, and the yes is kept for good",
               [yes["asked"], yes["held"], load(state_file)["private_words"], ask.answer_of(WORDS_ID, asks_file), message in load(state_file)["asks"]], [1, 0, "yes", None, True])
 
@@ -626,10 +728,45 @@ def selftest() -> int:
 
         outcome.update({"code": 0, "line": "Left unanswered."})
         go(page(comment("k3")), noon + timedelta(hours=24))
-        gone = ident(["replies:send:k3", "replies:skip:k3"])
+        gone = of_comment("k3")
         taps.append((gone, "Skip"))
         late = go(page(), noon + timedelta(hours=24))
         check("a tap for something that is settled already runs nothing", [late["ran"], "replies:skip:k3" in ran, load(state_file)["asks"][gone]["ran"]["line"]], [1, False, NOT_NEEDED])
+
+        # My own words: typed in Telegram, they run the button that takes them, and are kept nowhere but with the answer.
+        outcome.update({"code": 0, "line": "Sent on Bluesky."})
+        go(direct(say, skip), noon + timedelta(hours=25))
+        own = ident(["replies:say:k4|", "replies:skip:k4"])
+        check("the bot is handed the button for my own words and the address", [(one.get("write"), one.get("open")) for one in ask.listed(asks_file) if one["id"] == own],
+              [({"label": "Write my own", "ask": say["ask"], "most": 500, "at": 0}, {"label": "Open bsky.app", "url": "https://www.bsky.app/messages/abc"})])
+        taps.append((own, "Write my own", " Hi Ana,\n thanks for writing! "))
+        wrote = go(direct(say, skip), noon + timedelta(hours=25))
+        kept = load(state_file)["asks"][own]
+        check("what I typed runs the button with my words, once",
+              [wrote["ran"], ran[-1], ran.count("replies:say:k4|Hi Ana, thanks for writing!"), synced[-1]["told"], kept["ran"]["name"], kept["ran"]["code"]],
+              [1, "replies:say:k4|Hi Ana, thanks for writing!", 1, [{"id": own, "text": "Sent on Bluesky."}], "replies:say:k4|", 0])
+        check("my words are in no log and not in what is kept of the tap", ["thanks for writing" in "\n".join(logged), "thanks for writing" in state_file.read_text(encoding="utf-8"), logged[-1]],
+              [False, False, "to do by the bot: Replies \u00b7 Bluesky message from @ana: Write my own: done: Sent on Bluesky."])
+        go(direct(say, skip), noon + timedelta(hours=25))
+        check("and not a second time", ran.count("replies:say:k4|Hi Ana, thanks for writing!"), 1)
+        outcome.update({"code": 1, "line": "That answer has 600 characters; Bluesky takes 500 here. Nothing was sent."})
+        go(direct({**say, "name": "replies:say:k5|"}, {**skip, "name": "replies:skip:k5"}), noon + timedelta(hours=26))
+        long = ident(["replies:say:k5|", "replies:skip:k5"])
+        taps.append((long, "Write my own", "word " * 120))
+        refused = go(direct({**say, "name": "replies:say:k5|"}, {**skip, "name": "replies:skip:k5"}), noon + timedelta(hours=26))
+        again = next(one for one in ask.read(asks_file) if one["id"] == long)
+        check("words the platform does not take are not sent: asked again at once, with the reason, and with the button for my words",
+              [refused["ran"], refused["asked"], again["answer"], again["text"].splitlines()[0], again["write"]["label"]],
+              [1, 1, None, "That did not work: That answer has 600 characters; Bluesky takes 500 here. Nothing was sent.", "Write my own"])
+        outcome.update({"code": 0, "line": "Left unanswered."})
+        go(direct({**say, "name": "replies:say:k6|"}, {**skip, "name": "replies:skip:k6"}), noon + timedelta(hours=27))
+        wordless = ident(["replies:say:k6|", "replies:skip:k6"])
+        records = ask.read(asks_file)
+        next(one for one in records if one["id"] == wordless)["answer"] = {"choice": 1, "text": "Write my own", "at": "", "got": botfeed.local_iso(noon + timedelta(hours=27))}
+        ask.keep(records, asks_file, noon + timedelta(hours=27))
+        before = len(ran)
+        go(direct({**say, "name": "replies:say:k6|"}, {**skip, "name": "replies:skip:k6"}), noon + timedelta(hours=27))
+        check("an answer in my own words that came without words runs nothing", [len(ran) - before, load(state_file)["asks"][wordless]["ran"]["line"]], [0, NO_WORDS])
 
         state = load(state_file)
         state["asks"]["t-crashed"] = {"names": {"Send": "replies:send:k9"}, "about": "Replies", "ran": {"at": "2026-12-09T10:00:00+07:00", "name": "replies:send:k9", "code": None, "line": ""}}
@@ -643,17 +780,17 @@ def selftest() -> int:
         many = page(*[comment(f"m{number}") for number in range(9)], paused=False)
         full = a_round(many, allowed, lambda arguments: (0, "Done."), lambda: None, noon, state_file, asks_file, lambda line: None)
         check("six at a time", [full["asked"], full["left"], ask.open_count(asks_file)], [OPEN_MOST, 3, OPEN_MOST])
-        ask.took(200, json.dumps({"asks": 6, "asked": 0, "answers": [{"id": ident(["replies:send:m0", "replies:skip:m0"]), "choice": 1}]}), asks_file, noon)
+        ask.took(200, json.dumps({"asks": 6, "asked": 0, "answers": [{"id": of_comment("m0"), "choice": 1}]}), asks_file, noon)
         more = a_round(many, allowed, lambda arguments: (0, "Left unanswered."), lambda: None, noon, state_file, asks_file, lambda line: None)
         check("the next comes as I answer", [more["ran"], more["asked"], more["left"]], [1, 1, 2])
         check("waiting taps are seen without reading the page", waiting_taps(load(state_file), asks_file), False)
-        ask.took(200, json.dumps({"asks": 6, "asked": 0, "answers": [{"id": ident(["replies:send:m1", "replies:skip:m1"]), "choice": 0}]}), asks_file, noon)
+        ask.took(200, json.dumps({"asks": 6, "asked": 0, "answers": [{"id": of_comment("m1"), "choice": 0}]}), asks_file, noon)
         check("and a new tap is", waiting_taps(load(state_file), asks_file), True)
         state_file.unlink()
-        ask.took(200, json.dumps({"asks": 6, "asked": 0, "answers": [{"id": ident(["replies:send:m2", "replies:skip:m2"]), "choice": 0}]}), asks_file, noon)
+        ask.took(200, json.dumps({"asks": 6, "asked": 0, "answers": [{"id": of_comment("m2"), "choice": 0}]}), asks_file, noon)
         acts = []
         lost = a_round(many, allowed, lambda arguments: (acts.append(arguments[0]), (0, "Done."))[1], lambda: None, noon, state_file, asks_file, lambda line: None)
-        untouched = [ident([f"replies:send:m{number}", f"replies:skip:m{number}"]) for number in (7, 8)]
+        untouched = [of_comment(f"m{number}") for number in (7, 8)]
         check("what is kept was lost: no tap is run on a guess, its questions are taken back, and only what was never asked is asked",
               [acts, lost["ran"], lost["asked"], sorted(one["id"] for one in ask.read(asks_file)) == sorted(untouched)], [[], 0, 2, True])
         anew = a_round(many, allowed, lambda arguments: (acts.append(arguments[0]), (0, "Done."))[1], lambda: None, noon, state_file, asks_file, lambda line: None)
