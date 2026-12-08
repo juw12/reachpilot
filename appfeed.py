@@ -1182,9 +1182,9 @@ def selftest() -> int:
     check("what is asked for is said before an interview that is only spoken of", asked_in("The position is in Cebu. " + step), "As part of our initial screening, kindly complete the form below.")
     check("a place as a career site writes it", [place_named("China, Shenzhen"), place_named("US, CA, Santa Clara"), place_named("2 Locations"), place_named("Penang, Malaysia"), place_named("Taichung - Fab 16, Taiwan")],
           ["China", "United States", "", "Penang", "Taiwan"])
-    portal_only = lambda number, position: (f"acme , Thank You for Applying for a Job at Micron , Dear Sam , Thank you very much for taking the time to apply for the following position at Micron: Position: {position} Job Number: Application Date: 2026 Nov 1{number} We", 1795000000 + number)
+    portal_only = lambda number, position: (f"acme , Thank You for Applying for a Job at Borealis , Dear Sam , Thank you very much for taking the time to apply for the following position at Borealis: Position: {position} Job Number: Application Date: 2026 Nov 1{number} We", 1795000000 + number)
     seen_rows = dict([portal_only(1, "Process Engineer"), portal_only(2, "Yield Engineer"), portal_only(3, "Test Engineer")])
-    check("a town in the places file is counted by its country", [row["place"] for row in collect({"sent_log": {"emails": []}, "mail_seen": {"seen": seen_rows}, "places": {"Micron|Test Engineer": "Shenzhen"}}, today=date(2026, 12, 7))["applications"] if row["position"] == "Test Engineer"], ["China"])
+    check("a town in the places file is counted by its country", [row["place"] for row in collect({"sent_log": {"emails": []}, "mail_seen": {"seen": seen_rows}, "places": {"Borealis|Test Engineer": "Shenzhen"}}, today=date(2026, 12, 7))["applications"] if row["position"] == "Test Engineer"], ["China"])
     check("the review names what was read", len(review(mailbox)), 5 + 8)
     # What the applying computer says (applog.py): the company and the place of a mail of its other program, by
     # the mail's Message-ID, or by address, day and position while the mailbox was not read for it yet.
