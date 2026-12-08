@@ -75,6 +75,7 @@ import tempfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import ask
 import botfeed
 
 ANSWERS = ("yes", "no", "reply", "bounced")
@@ -965,7 +966,8 @@ def run() -> int:
     problem = keep_feed(feed)
     if problem:
         botfeed.log("applications: " + problem)
-    status, said = botfeed.send(packed(feed), worker)
+    # With this computer's open questions (ask.py); what I tapped in Telegram comes back with the answer.
+    status, said = ask.with_feed(packed(feed), worker)
     if status == 200:
         botfeed.log("fed the bot: " + figures(feed))
         return 0

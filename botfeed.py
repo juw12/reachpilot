@@ -10,6 +10,9 @@ each scheduled lane, the things that are still open, and what the chats finished
     python botfeed.py install    the launchd task (every 30 minutes)
     python botfeed.py selftest   offline checks of the collecting
 
+The feed also carries what this computer wants to know from me (ask.py): the bot asks it with buttons, and the
+button I tapped comes back in the Worker's answer to the next feed.
+
 The feed is signed with a key made here on first use (modules/botfeed/key.json, mode 600, never committed). The
 Worker holds only the key's SHA-256, so nothing that leaves this computer can be used to feed the bot.
 
@@ -57,6 +60,7 @@ LATE_GRACE = timedelta(minutes=60)   # a lane is late when its time passed this 
 AWAKE_FIRST = timedelta(minutes=15)  # ... and the computer has been awake long enough to have run it
 TIMED_OUT = 124
 TEXT_MOST = 72
+ANSWER_MOST = 20000     # characters read of what the Worker says: it hands back the answers to this computer's questions (ask.py)
 CONFIG_DEFAULTS = {
     "worker": "",          # https://bots.<name>.workers.dev
     "computer": "",        # how the bot calls this computer; the host name when empty
@@ -472,7 +476,7 @@ def send(feed: dict, worker: str) -> tuple[int, str]:
                                      headers={"Content-Type": "application/json", "X-Feed-Key": feed_key(), "User-Agent": "reachpilot-botfeed"})
     try:
         with urllib.request.urlopen(request, timeout=25, context=certificates()) as answer:
-            return answer.status, answer.read(600).decode("utf-8", "replace")
+            return answer.status, answer.read(ANSWER_MOST).decode("utf-8", "replace")
     except urllib.error.HTTPError as error:
         return error.code, error.read(600).decode("utf-8", "replace")
     except (urllib.error.URLError, OSError, ValueError) as error:
@@ -498,7 +502,9 @@ def run() -> int:
     feed = collect()
     PRIVATE.mkdir(parents=True, exist_ok=True)
     LAST_FILE.write_text(json.dumps(feed, ensure_ascii=False, indent=1), encoding="utf-8")
-    status, said = send(feed, worker)
+    import ask  # here, not at the top: ask.py reads the key and the address through this file
+    # The feed takes this computer's open questions along, and what I tapped in Telegram comes back with it.
+    status, said = ask.with_feed(feed, worker)
     today = next(iter(feed["days"].values()))
     summary = f"{len(feed['lanes'])} lanes, {len(feed['open'])} open, {len(feed['did'])} done, today {today['applied']} applied"
     if status == 200:
