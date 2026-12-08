@@ -6739,6 +6739,16 @@ with contextlib.redirect_stdout(appfeed_said):
     appfeed_code = appfeed.selftest()
 check(appfeed_code == 0, "appfeed: its own checks pass" + ("" if appfeed_code == 0 else ": " + appfeed_said.getvalue().strip()[:400]))
 
+# --- What this computer asks me through the bot (ask.py): a question with buttons, and the tap that comes back with a feed.
+import ask  # noqa: E402
+
+ask_said = io.StringIO()
+with contextlib.redirect_stdout(ask_said):
+    ask_code = ask.selftest()
+check(ask_code == 0, "ask: its own checks pass" + ("" if ask_code == 0 else ": " + ask_said.getvalue().strip()[:400]))
+check("ask.with_feed(feed, worker)" in Path(botfeed.__file__).read_text(encoding="utf-8") and "ask.with_feed(packed(feed), worker)" in Path(appfeed.__file__).read_text(encoding="utf-8"),
+      "ask: both feeds carry the open questions and take the answers")
+
 # --- The dashboard's card "What came back": the rows the bot is fed, counted for the two Job search pages.
 import re as answers_re  # noqa: E402
 
