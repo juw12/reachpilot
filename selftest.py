@@ -865,6 +865,10 @@ try:
           "hub inbox: only a 'needs you' group goes to To do, with its mails as links")
     check(inbox["stale"] is False and not any("not gone through" in row["title"] for row in inbox_asks),
           "hub inbox: a card that does not say it is gone through by itself is never called stale")
+    import todoask  # noqa: E402
+
+    check(all(link.get("private") is True for link in inbox_asks[0]["links"]) and todoask.questions(inbox_asks, hub.phone_allowed) == [],
+          "hub inbox: what a mail is about is marked private, and a mail without an answer to tap is no question for the bot")
     inbox_long_ago, inbox_just_now = "2026-11-19 10:05", datetime.now().strftime("%Y-%m-%d %H:%M")
     for every, checked, stale in ((30, inbox_long_ago, True), (30, inbox_just_now, False), (30, None, True), (30, "2026-11-19", True),
                                   (True, inbox_long_ago, False), ("30", inbox_long_ago, False), (0, inbox_long_ago, False)):
@@ -928,6 +932,12 @@ try:
                            "Inbox: Asked": (2, ["Apply on the site", "Phone changed"])}
           and hub.inbox_todo(inbox)[1]["links"][0]["actions"] == inbox_mail("Apply on the site")["choices"],
           "hub inbox: To do lists what still waits for me, with the same answers: all of an urgent group, elsewhere only what asks")
+    inbox_by_bot = todoask.questions(hub.inbox_todo(inbox), hub.phone_allowed)
+    check([sorted(one["names"].values()) for one in inbox_by_bot]
+          == [sorted(inbox_offers(title)) for title in ("New sign-in", "For the record", "Apply on the site", "Phone changed")]
+          and [one["about"] for one in inbox_by_bot][:2] == ["Email \u00b7 New sign-in", "Email \u00b7 For the record"]
+          and all(one["private"] is True and one["choices"][-1] == todoask.LATER for one in inbox_by_bot),
+          "hub inbox: each mail that can be answered is a question for the bot with the same answers, private, so I am asked first whether it may show them")
     check(hub.run_action("inbox:answer:apply:done") == "Saved: Done." and not inbox_mail("Apply on the site")["open"]
           and inbox_mail("Apply on the site")["answer"]["label"] == "Done"
           and hub.INBOX_MOMENT.fullmatch(inbox_mail("Apply on the site")["answer"]["at"])
@@ -5689,6 +5699,14 @@ try:
     replies.run(replies_now)
     refused_item = replies.load_state()["items"][by_id["n1"]["key"]]
     refused_todo = hub.replies_todo(hub.replies_section())
+    refused_links = [link for item in refused_todo for link in item["links"] if link.get("actions")]
+    refused_by_bot = todoask.questions(refused_todo, hub.phone_allowed)
+    check(refused_links and all(link["private"] is (" message from @" in link["label"]) for link in refused_links)
+          and {True, False} <= {link["private"] for link in refused_links}
+          and refused_by_bot and all(action.split(":")[1] in ("send", "skip") for one in refused_by_bot for action in one["names"].values())
+          and all(one["private"] is (" message from @" in one["about"]) for one in refused_by_bot)
+          and not any("Write my own" in one["choices"] for one in refused_by_bot),
+          "replies: a comment can go to the bot as it is, a direct message is private, and the button that wants typed words stays in the app")
     check(replies_world["sent"] == [] and refused_item["status"] == "waiting" and "upstream is down" in refused_item["error"]
           and refused_todo[0]["failed"] is True
           and "Not sent: " in next(link["note"] for link in refused_todo[0]["links"] if link["url"] == by_id["n1"]["url"])
@@ -6748,6 +6766,24 @@ with contextlib.redirect_stdout(ask_said):
 check(ask_code == 0, "ask: its own checks pass" + ("" if ask_code == 0 else ": " + ask_said.getvalue().strip()[:400]))
 check("ask.with_feed(feed, worker)" in Path(botfeed.__file__).read_text(encoding="utf-8") and "ask.with_feed(packed(feed), worker)" in Path(appfeed.__file__).read_text(encoding="utf-8"),
       "ask: both feeds carry the open questions and take the answers")
+
+# --- The To do page asks me through the bot (todoask.py): its buttons as questions, and the tap runs the button once.
+todoask_said = io.StringIO()
+with contextlib.redirect_stdout(todoask_said):
+    todoask_code = todoask.selftest()
+check(todoask_code == 0, "todoask: its own checks pass" + ("" if todoask_code == 0 else ": " + todoask_said.getvalue().strip()[:400]))
+check(all("todoask.after_feed()" in Path(module.__file__).read_text(encoding="utf-8") for module in (botfeed, appfeed))
+      and botfeed.CONFIG_DEFAULTS.get("todo_asks") is True,
+      "todoask: a round runs after each feed that went through, and it is on unless the settings say false")
+todoask_page = todoask.questions([
+    {"priority": 1, "module": "Jobs", "title": "Today's job search failed", "detail": "It tries again tomorrow.", "action": "jobs_search_now", "action_label": "Search now", "links": []},
+    {"priority": 1, "module": "Platforms", "title": "Bluesky has to be connected again", "detail": "", "action": "channels_setup:bluesky", "action_label": "Connect again", "links": []},
+    {"priority": 2, "module": "Gmail", "title": "1 mail waits for your answer", "detail": "", "action": "gmail:check", "action_label": "Check now",
+     "links": [{"label": "Ken: an offer", "url": "", "note": "The salary is ...", "mail": True, "actions": [{"name": "gmail:mode:auto", "label": "Answer by itself"}]}]},
+], hub.phone_allowed)
+check([one["names"] for one in todoask_page] == [{"Search now": "jobs_search_now"}, {"Check now": "gmail:check"}]
+      and not any("salary" in one["text"] or "Ken" in one["text"] for one in todoask_page),
+      "todoask: with the real list of phone buttons, one that opens a window stays in the app and the words of a mail never come")
 
 # --- The dashboard's card "What came back": the rows the bot is fed, counted for the two Job search pages.
 import re as answers_re  # noqa: E402

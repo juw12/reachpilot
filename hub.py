@@ -733,7 +733,8 @@ def inbox_todo(section: dict | None) -> list[dict]:
             "priority": 1 if urgent or alarm else 2, "module": "Email", "title": f"Inbox: {group['title']}",
             "detail": group["note"] or f"{len(waiting)} mail(s) in {section['account'] or 'the inbox'} that only you can deal with.",
             "action": None, "action_label": None,
-            "links": [{"label": item["title"], "url": item["url"], "note": item["detail"], "actions": item["choices"]}
+            # private: what a mail is about. It goes to the bot only after I said so there (todoask.py).
+            "links": [{"label": item["title"], "url": item["url"], "note": item["detail"], "actions": item["choices"], "private": True}
                       for item in waiting],
         })
     return todo
@@ -2520,8 +2521,9 @@ def replies_todo(section: dict | None) -> list[dict]:
                 note += f" · Answer it on {item['platform']}"
             elif item["draft"]:
                 note += f" · Suggested answer: {item['draft']}"
+            # private: a message to me alone. A comment is public already (todoask.py asks before a private one goes to the bot).
             links.append({"label": f"{item['platform']} {'message' if item['kind'] == 'dm' else 'comment'} from @{item['author']}",
-                          "url": item["url"], "note": note, "actions": buttons})
+                          "url": item["url"], "note": note, "actions": buttons, "private": item["kind"] == "dm"})
         alone = section.get("mode") == "auto"
         items.append({
             "priority": 2, "module": "Replies",

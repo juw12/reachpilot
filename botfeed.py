@@ -71,6 +71,7 @@ CONFIG_DEFAULTS = {
     "off_lanes": [],       # lanes that exist but do not run on this computer: ["Inbox"]
     "email_sent_logs": [], # sent_log.json files of an e-mail lane: {"emails": [{"date", "subject"}]}
     "shorts_states": ["data/shorts/*/state.json"],  # the state of each shorts channel; a * is filled in
+    "todo_asks": True,     # the buttons of the To do page come to the bot as questions (todoask.py); false takes them back
 }
 
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -509,6 +510,9 @@ def run() -> int:
     summary = f"{len(feed['lanes'])} lanes, {len(feed['open'])} open, {len(feed['did'])} done, today {today['applied']} applied"
     if status == 200:
         log(f"fed the bot: {summary}")
+        import todoask  # here, not at the top: it reads this file, and the To do page with all its modules
+
+        todoask.after_feed()  # what I tapped on a To do question is run now, and what is new there is asked
         return 0
     reasons = {0: "the Worker could not be reached", 404: "the Worker has no feed address yet (not deployed)",
                503: "the Worker does not hold this feed's hash yet (python botfeed.py hash)", 403: "the Worker holds another hash than this key's"}

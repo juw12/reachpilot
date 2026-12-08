@@ -970,6 +970,9 @@ def run() -> int:
     status, said = ask.with_feed(packed(feed), worker)
     if status == 200:
         botfeed.log("fed the bot: " + figures(feed))
+        import todoask  # here, not at the top: it reads the To do page with all its modules
+
+        todoask.after_feed()  # what I tapped on a To do question is run now, and what is new there is asked
         return 0
     reasons = {0: "the Worker could not be reached", 404: "the Worker has no feed address yet (not deployed)",
                503: "the Worker does not hold this feed's hash yet (python appfeed.py hash)", 403: "the Worker holds another hash than this key's"}
