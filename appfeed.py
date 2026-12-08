@@ -49,6 +49,16 @@ an automatic reply (out of office, "we have received your application") is no an
 wrote without a yes or a no in it is a "reply". The sent log's "replied" is not an answer: it only says that
 some mail came from the recipient's domain, and for an address at gmail.com that is any mail at all.
 
+A row also says what waits for me ("waits": "answer" when the last mail of a person asks for a call, a form or
+an answer to a question; "site" when it asks for an application on their site) and what was asked ("asked",
+one sentence). It waits until a mail of mine replies to that mail (the mailbox reader says so: "mine"), or until
+it is 30 days old. For an invitation an applicant system sent, the inbox cannot say whether I answered: it waits
+until it is old, or until it is marked as done in the bot (/done).
+
+Where an application is for: the applying computer says it ("places", "email_applications",
+"portal_applications"). Where it says nothing: the legal form of the company, a town or a district in its title
+("Pte Ltd", "Sdn Bhd", "| East |"), else the country its address ends with. These are guesses, and only countries.
+
 With "replies", an answer is exact: it is on the application whose conversation it is in, a machine's mail is
 known by its headers and not by its words, and a bounce names the address. The applications of another program
 that sent from the same mailbox are rows too. The inbox is then only read for what came after the mailbox was
@@ -62,7 +72,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import botfeed
@@ -73,7 +83,9 @@ CHARACTERS_MOST = 380000    # the Worker refuses a feed of more than 400,000 cha
 TASK_PATH = "\\ReachPilot\\"
 TASK_NAME = "Applications feed"
 # A row as it is sent, in this order: the bot reads it by place.
-ROW = ("day", "lane", "company", "position", "place", "answer", "answered")
+ROW = ("day", "lane", "company", "position", "place", "answer", "answered", "waits", "asked")
+WAITS_DAYS = 30             # what a person asked for longer ago than this is not said to wait any more
+ASKED_MOST = 140
 SOURCE_DEFAULTS = {"sent_log": "", "jobs_index": "", "open_applications": "", "mail_seen": "", "places": "", "replies": "",
                    "email_applications": "", "portal_applications": ""}
 NOT_READ = ("feed_copy", "publish")   # named beside the sources: where this computer's feed and applog.py write
@@ -157,13 +169,36 @@ COMPANY_RULES = (
     re.compile(r"^(?P<company>[A-Z][\w&]*(?: [A-Z][\w&]*){0,2}) (?:- )?(?:Workday|HR|Careers|Accounts)\b"),
     re.compile(r", (?P<company>[A-Z][\w&]+) - (?:JR\d+|Your recent application)"),
 )
-REGIONS = ("Singapore", "Batam", "Johor", "Penang", "Malaysia", "Indonesia", "Vietnam", "Thailand", "Taiwan", "Japan", "China")
+REGIONS = ("Singapore", "Batam", "Johor", "Penang", "Malaysia", "Indonesia", "Vietnam", "Thailand", "Taiwan", "Japan", "China", "Philippines", "Hong Kong")
+# What a person asks me for: a question, or a request. With it, the application waits for me.
+ASK = re.compile(r"\?(?=\s|$)|\b(?:could|can|would|will) you\b|\bplease (?:share|send|provide|let|confirm|advise|reply|fill|complete|indicate|revert|submit|apply|find|sign)"
+                 r"|\bkindly\b|let (?:me|us) know|are you (?:able|available|free|open|keen|interested)|your (?:availability|expected salary|notice period|earliest)", re.I)
+# "Please apply online": what waits for me is an application on their site, not an answer by mail.
+APPLY_THERE = re.compile(r"\bapply (?:online|via|through|on|at|here|directly)\b|\b(?:submit|complete) (?:your|an|the) application\b", re.I)
+# The country a company's name or a title gives away when the mail names no place: the legal form of the
+# company, a town, a district as an agency writes it ("| East |", "(Chemical/West)"), another script. A guess.
+PLACE_HINTS = (
+    ("Batam", re.compile(r"\bbatam\b|batamindo|\bmuka kuning\b|\btanjung uncang\b", re.I)),
+    ("Johor", re.compile(r"\bjohor\b|\biskandar\b|\bsenai\b|pasir gudang|\bkulai\b", re.I)),
+    ("Penang", re.compile(r"\bpenang\b|bayan lepas|batu kawan|\bprai\b|bukit mertajam", re.I)),
+    ("Singapore", re.compile(r"\bpte\.? ?ltd\b|\b(?:tuas|jurong|woodlands|changi|ang mo kio|tampines|pasir ris|yishun|kallang|bedok|sgd)\b"
+                             r"|[(/] ?(?:west|east|north|north[- ]?east|central)\)|\| ?(?:west|east|north|north[- ]?east|central) ?\|", re.I)),
+    ("Malaysia", re.compile(r"\bsdn\.? ?bhd\b|\bberhad\b|kuala lumpur|\bselangor\b|shah alam|\bseremban\b|\bmelaka\b|\bmalacca\b|\bklang\b|\bkulim\b|\bkedah\b|\bmyr\b", re.I)),
+    ("Indonesia", re.compile(r"^pt\.? |\bjakarta\b|\bcikarang\b|\bkarawang\b|\bsurabaya\b|\bbekasi\b|\btangerang\b", re.I)),
+    ("Vietnam", re.compile(r"\bhanoi\b|\bha noi\b|ho chi minh|\bhcmc\b|bac ninh|hai phong|da nang|binh duong|dong nai|phu tho", re.I)),
+    ("Thailand", re.compile(r"\bpcl\b|\bbangkok\b|\bchonburi\b|\brayong\b|\bayutthaya\b|pathum thani|samut prakan|bang khun tien|[\u0e00-\u0e7f]", re.I)),
+    ("Taiwan", re.compile(r"\btaipei\b|\bhsinchu\b|\btaichung\b|\btainan\b|\bkaohsiung\b|\btaoyuan\b", re.I)),
+    ("Philippines", re.compile(r"\bcebu\b|\bmanila\b|\blaguna\b|\bcavite\b|\bmakati\b", re.I)),
+    ("China", re.compile(r"\bshenzhen\b|\bshanghai\b|\bsuzhou\b|\bdongguan\b|\bbeijing\b", re.I)),
+)
+COUNTRY_CODES = {"US": "United States", "UK": "United Kingdom", "IN": "India", "IL": "Israel", "DE": "Germany", "KR": "Korea", "JP": "Japan", "CN": "China"}
 # A mail that only says its writer is away. It often has a machine's header, but not always.
 AWAY = re.compile(r"automatic reply|auto[- ]?reply|out of (?:the )?office|on (?:annual |medical |maternity |paternity )?leave|limited access to (?:e-?mail|my)"
                   r"|no longer (?:with|work)|has left the company", re.I)
 # The country an address ends with, for an application whose mail names no place. It is where the company's
 # mail is registered, which is most often where the job is: a guess, and only the country.
-ADDRESS_ENDS = {"sg": "Singapore", "my": "Malaysia", "id": "Indonesia", "vn": "Vietnam", "th": "Thailand", "tw": "Taiwan", "jp": "Japan", "cn": "China"}
+ADDRESS_ENDS = {"sg": "Singapore", "my": "Malaysia", "id": "Indonesia", "vn": "Vietnam", "th": "Thailand", "tw": "Taiwan", "jp": "Japan", "cn": "China",
+                "ph": "Philippines", "hk": "Hong Kong", "au": "Australia", "kr": "Korea", "in": "India", "de": "Germany"}
 # Mail addresses anyone can have: the part after the @ says nothing about a company.
 FREE_MAIL = re.compile(r"^(?:gmail|googlemail|yahoo|ymail|hotmail|outlook|live|icloud|me|proton|protonmail|qq|163|126|singnet|aol|msn)\.", re.I)
 
@@ -271,6 +306,32 @@ def region_of(text: object) -> str:
         if region.lower() in words.lower():
             return region
     return words
+
+
+def hinted_place(*words: object) -> str:
+    """The country a company's name or a title gives away (PLACE_HINTS); "" when it gives none away."""
+    for text in words:
+        for place, rule in PLACE_HINTS:
+            if rule.search(squeezed(text)):
+                return place
+    return ""
+
+
+def asked_in(words: object) -> str:
+    """Of what a person wrote, the sentence that asks for something, short enough to be said in a line."""
+    sentences = [sentence.strip() for sentence in re.split(r"(?<=[.?!])\s+", squeezed(words)) if sentence.strip()]
+    asks = lambda sentence: SITE.search(sentence) or APPLY_THERE.search(sentence) or STEP.search(sentence) or ASK.search(sentence)
+    for fits in (asks, YES.search):          # what is asked for comes before "an interview" that is only spoken of
+        for sentence in sentences:
+            if fits(sentence):
+                return sentence if len(sentence) <= ASKED_MOST else sentence[:ASKED_MOST - 1].rstrip() + "\u2026"
+    return ""
+
+
+def inbox_words(text: object) -> str:
+    """Of a row of the inbox (sender , subject , first words), the words of the mail."""
+    parts = squeezed(text).split(" , ", 2)
+    return re.sub(r"^has attachment , ", "", parts[-1]) if len(parts) == 3 else squeezed(text)
 
 
 # ---------------------------------------------------------------- what a mail is
@@ -411,6 +472,40 @@ def answer_of(record: dict) -> tuple[str, str]:
     return decided if decided[0] else talked if talked[0] else bounced
 
 
+def waits_of(record: dict, now: float) -> tuple[str, str, str]:
+    """(what waits for me, what they asked, since which day) on one application; ("", "", "") when nothing does.
+
+    It waits when the last mail of a person asks for something (a call, a form, a question: "answer"; an
+    application on their site: "site"), I have not answered that mail since ("mine", which the mailbox reader
+    sets when a mail of mine replies to theirs), and it is not older than WAITS_DAYS. A refusal asks for nothing.
+    """
+    people = [reply for reply in record.get("replies") or [] if isinstance(reply, dict) and not reply.get("bounce") and not reply.get("auto")]
+    people = [reply for reply in people if not AWAY.search(squeezed(f"{reply.get('subject', '')} , {reply.get('words', '')}"))]
+    if not people:
+        return "", "", ""
+    last = max(people, key=lambda one: one.get("at") or 0)
+    at = last.get("at") or 0
+    mine = record.get("mine") if isinstance(record.get("mine"), (int, float)) else 0
+    if now - at > WAITS_DAYS * 86400:
+        return "", "", ""
+    words = squeezed(last.get("words"))
+    said = squeezed(f"{last.get('subject', '')} , {words}")
+    kind = ""
+    if SITE.search(said) or APPLY_THERE.search(words):
+        kind = "site"
+    elif NO.search(said):
+        kind = ""
+    elif STEP.search(said):
+        kind = "answer"
+    elif AUTOMATIC.search(said) or RECEIVED.search(said):
+        kind = ""
+    elif YES.search(said) or ASK.search(words):
+        kind = "answer"
+    if kind == "answer" and mine >= at:
+        kind = ""               # answered by mail. An application to make on their site is not made by a mail that says "I will"
+    return (kind, asked_in(words), day_of_stamp(at)) if kind else ("", "", "")
+
+
 def company_of_address(address: str) -> str:
     """"hr@acme-tech.com.sg" -> "Acme Tech": the company as its mail address names it; "" for a free mail address."""
     domain = squeezed(address).lower().split("@")[-1]
@@ -436,12 +531,15 @@ def company_of_record(record: dict) -> str:
 
 
 def place_of_record(record: dict) -> str:
-    """Where an application of the other program is for: a region its mail names, else the country its address ends with."""
+    """Where an application of the other program is for: a region its mail names, else what its title or the
+    company's name gives away, else the country its address ends with."""
     for words in (record.get("subject"), job_words(record)):
         named = region_of(words)
         if named in REGIONS:
             return named
-    return ADDRESS_ENDS.get(squeezed(record.get("to")).lower().rsplit(".", 1)[-1], "")
+    subject = SUBJECT.search(squeezed(record.get("subject")))
+    return (hinted_place(subject.group(1) if subject else "", company_of_record(record))
+            or ADDRESS_ENDS.get(squeezed(record.get("to")).lower().rsplit(".", 1)[-1], ""))
 
 
 def known_application(record: dict, position: str, known) -> dict:
@@ -461,7 +559,7 @@ def known_application(record: dict, position: str, known) -> dict:
     return {}
 
 
-def put_exact(rows: list[dict], replies, known=None) -> list[dict]:
+def put_exact(rows: list[dict], replies, known=None, now: float = 0) -> list[dict]:
     """Puts what the mailbox says came back on the rows of the sent log. -> the applications that are not in the
     sent log (another program sent them), as rows. Every row it knows is marked with the time the mailbox was read.
     known: what the applying computer says of those other applications (the "email_applications" source); its
@@ -469,6 +567,7 @@ def put_exact(rows: list[dict], replies, known=None) -> list[dict]:
     if not isinstance(replies, dict) or not isinstance(replies.get("applications"), dict):
         return []
     read_at = replies.get("read") if isinstance(replies.get("read"), (int, float)) else 0
+    now = now or read_at
     records = [record for record in replies["applications"].values() if isinstance(record, dict)]
     logged = {squeezed(record.get("log")): record for record in records if record.get("log")}
     for row in rows:
@@ -476,6 +575,9 @@ def put_exact(rows: list[dict], replies, known=None) -> list[dict]:
         if not answers:
             continue
         row["checked"] = read_at
+        waiting = [found for found in (waits_of(logged[log], now) for log in row["logs"] if log in logged) if found[0]]
+        if waiting:
+            row["waits"], row["asked"], row["since"] = max(waiting, key=lambda found: found[2])
         said = sorted((answer for answer in answers if answer[0] in ("yes", "no", "reply")), key=lambda answer: (answer[0] != "reply", answer[1]))
         if said:
             row["answer"], row["answered"] = said[-1]
@@ -487,11 +589,13 @@ def put_exact(rows: list[dict], replies, known=None) -> list[dict]:
         if record.get("log") or not subject or not re.match(r"\d{4}-\d{2}-\d{2}$", str(record.get("day", ""))):
             continue
         answer, answered = answer_of(record)
+        waits, asked, since = waits_of(record, now)
         position = squeezed(subject.group(1))
         opened = squeezed(record.get("subject")).lower().startswith("open application")
         said = known_application(record, position, known)
         more.append({"day": record["day"], "lane": "email", "company": squeezed(said.get("company")) or company_of_record(record),
                      "position": "Open application" if opened else position, "place": squeezed(said.get("place")) or place_of_record(record), "answer": answer, "answered": answered,
+                     "waits": waits, "asked": asked, "since": since,
                      "mail": plain(position), "sent": -2 - number, "flagged": False, "to": squeezed(record.get("to")).lower(), "logs": [], "checked": read_at})
     return more
 
@@ -563,6 +667,8 @@ def portal_rows(mails: list[dict]) -> list[dict]:
             row["refs"].add(read["ref"])
         if read["kind"] in ("yes", "no"):
             row["answer"], row["answered"] = read["kind"], mail["day"]
+            invited = read["kind"] == "yes"       # the inbox cannot say whether I answered: it waits until it is too old
+            row["waits"], row["asked"], row["since"] = ("answer", asked_in(inbox_words(mail.get("text"))), mail["day"]) if invited else ("", "", "")
     return rows
 
 
@@ -609,6 +715,9 @@ def answer_emails(rows: list[dict], mails: list[dict]) -> list[dict]:
             more.append(hit[0])
         for row in hit:
             row["answer"], row["answered"] = read["kind"], mail["day"]
+            if decided:
+                invited = read["kind"] == "yes"
+                row["waits"], row["asked"], row["since"] = ("answer", asked_in(inbox_words(mail.get("text"))), mail["day"]) if invited else ("", "", "")
     return more
 
 
@@ -650,13 +759,27 @@ def put_places(rows: list[dict], places) -> None:
         for name in [*sorted(row.get("refs", ())), row["position"]]:
             place = known.get(plain(row["company"]) + "|" + plain(name))
             if place:
-                row["place"] = place
+                row["place"] = place_named(place)     # "Shenzhen" is counted with China, like every other row
                 break
 
 
+def place_named(text: object) -> str:
+    """A place as a career site writes it ("China, Shenzhen", "Fab 10N/X, Singapore", "US, CA, Santa Clara"), as it is counted here."""
+    words = squeezed(text)
+    if not words or re.match(r"\d+ Locations?$", words, re.I):
+        return ""
+    region = region_of(words)
+    if region in REGIONS:
+        return region
+    hinted = hinted_place(words)
+    first = words.split(",")[0].strip()
+    return hinted or COUNTRY_CODES.get(first, words)
+
+
 def collect(sources: dict | None = None, today: date | None = None) -> dict:
-    """The feed: {"computer", "applications": [...]}; under "missing" the sources that could not be read, and
-    under "left_out" how many rows the Worker has no room for."""
+    """The feed: {"computer", "applications": [...], "read": when the mailbox was last read (Unix seconds, 0 when
+    it was not)}; under "missing" the sources that could not be read, under "left_out" how many rows the Worker
+    has no room for."""
     config = botfeed.load_config()
     read = sources if sources is not None else {name: read_source(where) for name, where in named_sources(config).items() if name not in NOT_READ}
     missing = [name for name in ("sent_log", "mail_seen") if read.get(name) is None]
@@ -669,28 +792,36 @@ def collect(sources: dict | None = None, today: date | None = None) -> dict:
         if found and day_of_stamp(stamp):
             if found["subject"] and any(begin in plain(text) for begin in known):
                 continue  # the mailbox read this very mail: it is on its application already
-            mails.append({"day": day_of_stamp(stamp), "stamp": float(stamp), "read": found})
+            mails.append({"day": day_of_stamp(stamp), "stamp": float(stamp), "read": found, "text": text})
+    day = today or date.today()
+    last = day.isoformat()
+    oldest_wait = (day - timedelta(days=WAITS_DAYS)).isoformat()
+    replies = read.get("replies") if isinstance(read.get("replies"), dict) else {}
     rows = email_rows(read.get("sent_log"), read.get("jobs_index"), read.get("open_applications"))
-    rows += put_exact(rows, read.get("replies"), read.get("email_applications"))
+    rows += put_exact(rows, replies, read.get("email_applications"), datetime(day.year, day.month, day.day, 23, 59).timestamp())
     rows += answer_emails(rows, mails)
     rows += portal_rows(mails)
     rows += put_portal(rows, read.get("portal_applications"))
     put_places(rows, read.get("places"))
-    last = (today or date.today()).isoformat()
     sent = []
     for row in sorted(rows, key=lambda one: one["day"]):
         if not row["day"] or row["day"] > last:
             continue
+        answer = row["answer"] if row["answer"] in ANSWERS else ""
+        waits = row.get("waits", "") if answer in ("yes", "reply") and row.get("since", "") >= oldest_wait else ""
         sent.append({"day": row["day"], "lane": row["lane"], "company": botfeed.tidy(row["company"], 40), "position": botfeed.tidy(row["position"], 70),
-                     "place": botfeed.tidy(row["place"], 28), "answer": row["answer"] if row["answer"] in ANSWERS else "", "answered": row["answered"]})
+                     "place": botfeed.tidy(row["place"] or hinted_place(row["position"], row["company"]), 28), "answer": answer,
+                     "answered": row.get("since") if waits else row["answered"], "waits": waits, "asked": botfeed.tidy(row.get("asked", ""), ASKED_MOST) if waits else ""})
     kept, left_out = fitted(sent)
-    return {"computer": botfeed.tidy(config.get("computer"), 24) or botfeed.platform.node().split(".")[0] or "computer", "applications": kept, "missing": missing, "left_out": left_out}
+    read_at = replies.get("read") if isinstance(replies.get("read"), (int, float)) else 0
+    return {"computer": botfeed.tidy(config.get("computer"), 24) or botfeed.platform.node().split(".")[0] or "computer", "applications": kept,
+            "read": int(read_at), "missing": missing, "left_out": left_out}
 
 
 def fitted(rows: list[dict], most: int = ROWS_MOST, characters: int = CHARACTERS_MOST) -> tuple[list[dict], int]:
     """(the rows the Worker has room for, how many were left out). The oldest rows without an answer go first:
     an answer is not lost to make room, and what is left out is said in the log, never dropped in silence."""
-    size = lambda row: len(json.dumps([row[name] for name in ROW])) + 2
+    size = lambda row: len(json.dumps([row.get(name, "") for name in ROW])) + 2
     over_rows = len(rows) - most
     over_characters = sum(size(row) for row in rows) + 200 - characters
     out: set[int] = set()
@@ -709,7 +840,7 @@ def fitted(rows: list[dict], most: int = ROWS_MOST, characters: int = CHARACTERS
 def packed(feed: dict) -> dict:
     """The feed as it is sent: a row as a list in the order of ROW, which is little more than half the
     characters of a row with its names."""
-    return {**feed, "applications": [[row[name] for name in ROW] for row in feed["applications"]]}
+    return {**feed, "applications": [[row.get(name, "") for name in ROW] for row in feed["applications"]]}
 
 
 def figures(feed: dict) -> str:
@@ -721,7 +852,8 @@ def figures(feed: dict) -> str:
     by_place = ", ".join(f"{name} {much}" for name, much in sorted(places.items(), key=lambda item: -item[1])[:6])
     return (f"{len(rows)} applications ({count(lambda row: row['lane'] == 'email')} by e-mail, {count(lambda row: row['lane'] == 'portal')} on company sites): "
             f"{count(lambda row: row['answer'] == 'yes')} yes, {count(lambda row: row['answer'] == 'no')} no, {count(lambda row: row['answer'] == 'reply')} replied without a decision, "
-            f"{count(lambda row: row['answer'] == 'bounced')} not delivered, {count(lambda row: not row['answer'])} no answer; {by_place}")
+            f"{count(lambda row: row['answer'] == 'bounced')} not delivered, {count(lambda row: not row['answer'])} no answer; "
+            f"{count(lambda row: row.get('waits'))} wait for me; {by_place}")
 
 
 # ---------------------------------------------------------------- the rows, kept for the dashboard's card
@@ -913,7 +1045,7 @@ def selftest() -> int:
         "email|Agency One|Mechanical Engineer|Singapore|no", "email|Agency One|Design Engineer (Tooling)|Singapore|no", "email||NPI Engineer||",
         "email||Tooling Engineer||", "email||CAD Engineer||", "portal|Dune AI|Software Engineer||yes", "email|Plant Ltd|Open application|Batam|",
         "email||MAINTENANCE ENGINEER (AWS plus bonuses)||yes", "portal|Acme|Senior Product Engineer||no", "portal|Borealis|Engineer, Yield Enhancement||",
-        "portal|Corvid|Senior NPI Engineer||", "portal|Acme|Senior Interconnect Engineer - Manufacturing|Shenzhen|yes", "portal|Borealis|HBM PROCESS ENGINEER||no"]))
+        "portal|Corvid|Senior NPI Engineer||", "portal|Acme|Senior Interconnect Engineer - Manufacturing|China|yes", "portal|Borealis|HBM PROCESS ENGINEER||no"]))
     check("nothing is missing", feed["missing"], [])
     sent = packed(feed)
     check("a row is sent as a list, in the order of ROW", [sent["computer"] == feed["computer"], len(sent["applications"]), [len(row) for row in sent["applications"]] == [len(ROW)] * len(rows),
@@ -1008,7 +1140,51 @@ def selftest() -> int:
     check("the company is the one the application names, else the one its address names",
           [company_of_record(at_one), company_of_record(by_one), company_of_record(wrote("Dear Sir, please find my CV."))], ["Borealis Works Pte. Ltd", "Zenith Parts (S) Pte Ltd", "Borealis Works"])
     check("where the applicant works is not where the job is", [place_of_record(at_one), place_of_record(by_one),
-          place_of_record(wrote("I would like to apply for the QC Engineer position at Borealis Vietnam, as advertised on LinkedIn. I am an engineer in Batam"))], ["", "Singapore", "Vietnam"])
+          place_of_record(wrote("I would like to apply for the QC Engineer position at Borealis Vietnam, as advertised on LinkedIn. I am an engineer in Batam")),
+          place_of_record(wrote("I would like to apply for the QC Engineer position at Borealis Works, as advertised on LinkedIn. I am an engineer in Batam, Indonesia"))],
+          ["Singapore", "Singapore", "Vietnam", ""])
+    check("a company's legal form, a town or a district gives the country away; a bare name gives nothing", [
+        hinted_place("Process Engineer | Up to $5,000 | East | Electronics"), hinted_place("EHS Executive (Chemical/West)"), hinted_place("Production Engineer", "Corvid Manufacturing Sdn. Bhd"),
+        hinted_place("QC Supervisor (\u0e2b\u0e31\u0e27\u0e2b\u0e19\u0e49\u0e32)"), hinted_place("Fresh graduate", "Dune Group PCL"), hinted_place("R&D Executive", "PT Corvid Automotive"),
+        hinted_place("Process Engineer (Senai)"), hinted_place("Equipment Engineer", "Acme"), hinted_place("Northeast Asia Sales Engineer")],
+        ["Singapore", "Singapore", "Malaysia", "Thailand", "Thailand", "Indonesia", "Johor", "", ""])
+
+    # What waits for me: the last mail of a person asks for something, and I have not answered that mail.
+    asks = lambda words, at=1796000000, **more: {"to": "a@b.example", "replies": [back(1, "x")] and [{"at": at, "from": "a@b.example", "subject": "Re: Application", "words": words, "auto": "", "bounce": "", "failed": [], "how": "thread"}], **more}
+    now = 1796000000 + 3 * 86400
+    check("a call asked for waits for me, with what was asked", waits_of(asks("Hi Sam. Are you able to have a chat tomorrow 3pm? Regards, Eli"), now)[:2], ("answer", "Are you able to have a chat tomorrow 3pm?"))
+    check("it waits no more once I answered that mail, or when it is old", [
+        waits_of(asks("Are you able to have a chat tomorrow 3pm?", mine=1796000000 + 3600), now)[0],
+        waits_of(asks("Are you able to have a chat tomorrow 3pm?", mine=1796000000 - 3600), now)[0],
+        waits_of(asks("Are you able to have a chat tomorrow 3pm?"), now + (WAITS_DAYS + 1) * 86400)[0]], ["", "answer", ""])
+    check("a form to complete and a question wait; a refusal, 'we will contact you' and 'under review' do not", [
+        waits_of(asks(step), now)[0], waits_of(asks("Ms Tan will reach out. In the meantime, could you share what drew you to this role?"), now)[0],
+        waits_of(asks("Unfortunately we are unable to proceed. Do you have other profiles in mind?"), now)[0],
+        waits_of(asks("Thank you for contacting me. I will have the consultant in charge contact you."), now)[0],
+        waits_of(asks("Thank you for checking in. Your profile is currently under review. I will get in touch with you."), now)[0]], ["answer", "answer", "", "", ""])
+    check("'apply on our site' waits as an application to make there, also after I wrote that I will", [
+        waits_of(asks(only_site), now)[0], waits_of(asks(only_site, mine=1796000000 + 3600), now)[0], waits_of(asks("Thanks for your interest Sam, Please apply online for your application to be considered."), now)[:2]],
+        ["site", "site", ("site", "Thanks for your interest Sam, Please apply online for your application to be considered.")])
+    asked_box = {"read": 1796000000 + 86400, "applications": {
+        "w1": {"log": "<1@mail.example>", "at": 1795000000, "day": "2026-11-02", "to": "a@agency.example", "subject": "x", "replies": asks("Hi Sam, are you free for a quick call tomorrow?")["replies"]},
+        "w2": {"log": "", "at": 1795000000, "day": "2026-11-20", "to": "hr@borealis-works.com", "subject": "Application for QC Engineer \u2013 Sam Lee",
+               "said": "I would like to apply for the QC Engineer position at Borealis Works, as advertised on LinkedIn.", "mine": 1796000000 + 60,
+               "replies": asks("Hi Sam, are you free for a quick call tomorrow?")["replies"]}}}
+    waiting_feed = collect({"sent_log": sent_log, "jobs_index": index, "replies": asked_box, "mail_seen": {"seen": {invited: 1796050000}}}, today=date(2026, 12, 7))
+    check("the rows say what waits, and since when", sorted((row["company"], row["answer"], row["waits"], row["answered"], row["asked"]) for row in waiting_feed["applications"] if row["waits"] or row["position"] == "QC Engineer"), [
+        ("Acme", "yes", "answer", "2026-11-30", "Our team is interested in speaking with you about our JR2000002 Senior Interconnect Engineer - Manufacturing opportunity."),
+        ("Agency One", "yes", "answer", "2026-11-30", "Hi Sam, are you free for a quick call tomorrow?"),
+        ("Agency One", "yes", "answer", "2026-11-30", "Hi Sam, are you free for a quick call tomorrow?"),
+        ("Borealis Works", "yes", "", "2026-11-30", "")])
+    check("the feed says when the mailbox was read, and a row is sent with its nine fields", [waiting_feed["read"], len(packed(waiting_feed)["applications"][0]), len(ROW)], [1796000000 + 86400, 9, 9])
+    check("an invitation of weeks ago waits no more", [row["waits"] for row in collect({"sent_log": sent_log, "mail_seen": {"seen": {invited: 1796050000}}}, today=date(2027, 1, 20))["applications"] if row["company"] == "Acme"], [""])
+
+    check("what is asked for is said before an interview that is only spoken of", asked_in("The position is in Cebu. " + step), "As part of our initial screening, kindly complete the form below.")
+    check("a place as a career site writes it", [place_named("China, Shenzhen"), place_named("US, CA, Santa Clara"), place_named("2 Locations"), place_named("Penang, Malaysia"), place_named("Taichung - Fab 16, Taiwan")],
+          ["China", "United States", "", "Penang", "Taiwan"])
+    portal_only = lambda number, position: (f"acme , Thank You for Applying for a Job at Micron , Dear Sam , Thank you very much for taking the time to apply for the following position at Micron: Position: {position} Job Number: Application Date: 2026 Nov 1{number} We", 1795000000 + number)
+    seen_rows = dict([portal_only(1, "Process Engineer"), portal_only(2, "Yield Engineer"), portal_only(3, "Test Engineer")])
+    check("a town in the places file is counted by its country", [row["place"] for row in collect({"sent_log": {"emails": []}, "mail_seen": {"seen": seen_rows}, "places": {"Micron|Test Engineer": "Shenzhen"}}, today=date(2026, 12, 7))["applications"] if row["position"] == "Test Engineer"], ["China"])
     check("the review names what was read", len(review(mailbox)), 5 + 8)
     # What the applying computer says (applog.py): the company and the place of a mail of its other program, by
     # the mail's Message-ID, or by address, day and position while the mailbox was not read for it yet.
@@ -1086,7 +1262,7 @@ def selftest() -> int:
     room, left = fitted(many, most=5)
     check("with no room, the oldest rows without an answer are left out and counted",
           [[row["day"][-2:] for row in room], left], [["01", "04", "06", "07", "08"], 3])
-    one_row = len(json.dumps([many[1][name] for name in ROW])) + 2
+    one_row = len(json.dumps([many[1].get(name, "") for name in ROW])) + 2
     check("a feed too long for the Worker is cut the same way", [len(fitted(many, characters=200 + 6 * one_row + 4)[0]), fitted(many)[1]], [6, 0])     # + 4: the two rows that say "no"
     check("with answers only, the oldest go", [row["day"][-2:] for row in fitted([{**row, "answer": "no"} for row in many], most=6)[0]], ["03", "04", "05", "06", "07", "08"])
     for failure in failures:
