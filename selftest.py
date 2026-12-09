@@ -5492,6 +5492,8 @@ def replies_http(method, url, **sent):
         world["sent"].append(("bluesky", sent["json"]["record"]))
         return 200, {"uri": "at://did:plc:me/app.bsky.feed.post/mine1"}
     if url.endswith("chat.bsky.convo.sendMessage"):
+        if world.get("bsky_left"):  # what Bluesky answers when the person who wrote has closed the account
+            return 400, {"error": "InvalidRequest", "message": "recipient does not exist"}
         world["sent"].append(("bluesky message", sent["json"]))
         return 200, {}
     if url.endswith("/api/v1/accounts/verify_credentials"):
@@ -5715,6 +5717,14 @@ try:
     check(replies.action(f"replies:send:{by_id['n1']['key']}") == "Sent on Bluesky."
           and "error" not in replies.load_state()["items"][by_id["n1"]["key"]] and len(replies_world["sent"]) == 1,
           "replies: I can still send it myself, and the failure is cleared")
+    replies_world["bsky_left"] = True
+    left_said = replies.action(f"replies:say:{by_id['m9']['key']}|Glad it helps.")
+    left_item = replies.load_state()["items"][by_id["m9"]["key"]]
+    check("no longer on Bluesky" in left_said and left_item["status"] == "gone" and len(replies_world["sent"]) == 1
+          and not any(link["url"] == by_id["m9"]["url"] for item in hub.replies_todo(hub.replies_section()) for link in item["links"])
+          and "no longer waits" in replies_refused(f"replies:say:{by_id['m9']['key']}|Again."),
+          "replies: a message of a person who has left the platform is settled, so it is not asked about again")
+    replies_world["bsky_left"] = False
 
     # the chat service is down: that is said as it is, and nobody is told to connect again
     shutil.rmtree(replies.DATA_DIR)

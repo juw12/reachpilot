@@ -44,7 +44,9 @@ words, same buttons) asks nothing new and keeps the answer that came; an id with
 Without --id the id is made of the words, so the same words are the same question.
 
 The bot asks at once when the question is handed in (python ask.py ..., or ask.sync()), only in my own chat
-with it, and not between 22:00 and 06:00 Jakarta time: then the first feed of the morning asks. Until this
+with it, and not between 22:00 and 06:00 Jakarta time: then the first feed of the morning asks. The one
+exception is what todoask.py hands in for the To do page (ids "t-" and 16 hex digits): the bot (0.64.0 and
+later) sends those in three rounds a day, 07:30, 12:30 and 18:30, three at most in a round. Until this
 computer has read the answer I can change it in Telegram; after that the message says this computer has it.
 
 The questions and their answers are kept in modules/botfeed/asks.json (git-ignored); the key and the address
