@@ -9,11 +9,18 @@ with one tap and type nothing. The tap comes back to this computer, the button's
     python todoask.py show       what it would ask now; nothing is kept, sent or run
     python todoask.py install    a task of its own, every 10 minutes
     python todoask.py try        asks one question that changes nothing, to see the whole way work: tap "Try it"
+                                 (it comes with the bot's next round, see below)
     python todoask.py selftest   offline checks
 
 Without the task of its own a round runs after each feed (botfeed.py, appfeed.py), so a tap is acted on at the
 next feed; with it, within 10 minutes. "todo_asks": false in modules/botfeed/config.json switches it off and
 takes its questions back.
+
+When they reach my phone is the bot's part (0.64.0 and later). It does not ring for each question as it is
+handed in: the questions of a To do page go out in three rounds a day, at 07:30, 12:30 and 18:30 Jakarta time,
+each open for an hour, three at most in a round over all my computers together. The first of a round rings,
+the others come without a sound, and the same question goes out once a day. What has no room waits for a
+later round. A question an agent asks by itself (ask.py, any other id) still comes at once.
 
 What comes, and what does not:
 
@@ -33,8 +40,8 @@ What comes, and what does not:
 
 Every question has one more button, "Ask me tomorrow": it runs nothing, and the question comes again a day
 later if the item is still there. So does any question whose item is still on the To do page a day after my
-tap. An item that left the page takes its question back. A button that did not work is asked again at once,
-one time, with the reason above it.
+tap. An item that left the page takes its question back. A button that did not work is handed in again at
+once, one time, with the reason above it; the bot sends it in a round of the next day.
 
 A tap never runs twice: the action is written down before it starts (modules/botfeed/todo_asks.json,
 git-ignored). If this computer went down in the middle, the message says that it may not have gone through,
@@ -386,7 +393,7 @@ def a_round(todo: list, allowed, run, sync, now: datetime | None = None, state_f
         if (entry and not entry.get("again")) or question["id"] in lost:
             continue
         text = question["text"]
-        if entry:  # the button did not work: once more, at once, with the reason above it
+        if entry:  # the button did not work: handed in once more, at once, with the reason above it (the bot sends it in a later round)
             text = f"That did not work: {entry.pop('again')}\n\n{text}"
             changed = True
             if not ask.whole(text):
@@ -490,7 +497,8 @@ def try_it() -> int:
     if code != 0 or kept is None:
         print("not asked: the round did not go through (another one may be at work); it is asked by the next round. See botfeed.log")
         return 1
-    print("asked: \"A try of the To do buttons\" is with the bot (between 22:00 and 06:00 it comes in the morning). Tap \"Try it\" in Telegram:"
+    print("asked: \"A try of the To do buttons\" is with the bot. It comes with the bot's next round of To do questions"
+          " (07:30, 12:30 or 18:30 Jakarta time, each open for an hour; at once when one is open and has room). Tap \"Try it\" in Telegram:"
           " the next round answers under the message"
           + ("." if installed() else "; without the task of its own (python todoask.py install) that is the next feed."))
     return 0
@@ -713,7 +721,7 @@ def selftest() -> int:
         taps.append((message, "Send"))
         failed = go(page(comment("k2", private=True)), noon + timedelta(hours=22))
         record = next(one for one in ask.read(asks_file) if one["id"] == message)
-        check("a button that did not work is asked again at once, with the reason",
+        check("a button that did not work is handed in again at once, with the reason",
               [failed["ran"], failed["asked"], ran[-1], record["answer"], record["text"].splitlines()[0], synced[-1]["told"]],
               [1, 1, "replies:send:k2", None, "That did not work: Bluesky is not connected.", [{"id": message, "text": "That did not work: Bluesky is not connected."}]])
         check("the line for the old message is handed over once", [ask.to_tell(asks_file), load(state_file)["asks"][message]["failed"]], [[], 1])
@@ -721,7 +729,7 @@ def selftest() -> int:
         check("the tap on the old message is not taken for the new one", [quiet["ran"], quiet["asked"], ran.count("replies:send:k2")], [0, 0, 1])
         taps.append((message, "Send"))
         failed_twice = go(page(comment("k2", private=True)), noon + timedelta(hours=23))
-        check("a second failure is not asked a third time at once",
+        check("a second failure is not handed in a third time at once",
               [failed_twice["ran"], failed_twice["asked"], ran.count("replies:send:k2"), load(state_file)["asks"][message]["failed"], ask.answer_of(message, asks_file),
                synced[-1]["told"]],
               [1, 0, 2, 2, "Send", [{"id": message, "text": "That did not work: Bluesky is not connected."}]])
@@ -755,7 +763,7 @@ def selftest() -> int:
         taps.append((long, "Write my own", "word " * 120))
         refused = go(direct({**say, "name": "replies:say:k5|"}, {**skip, "name": "replies:skip:k5"}), noon + timedelta(hours=26))
         again = next(one for one in ask.read(asks_file) if one["id"] == long)
-        check("words the platform does not take are not sent: asked again at once, with the reason, and with the button for my words",
+        check("words the platform does not take are not sent: handed in again at once, with the reason, and with the button for my words",
               [refused["ran"], refused["asked"], again["answer"], again["text"].splitlines()[0], again["write"]["label"]],
               [1, 1, None, "That did not work: That answer has 600 characters; Bluesky takes 500 here. Nothing was sent.", "Write my own"])
         outcome.update({"code": 0, "line": "Left unanswered."})

@@ -499,12 +499,18 @@ def may_go_alone(item: dict, items: dict, now: datetime) -> bool:
     return len(alone) < ALONE_PER_DAY and all(other["person"] != item["person"] for other in alone)
 
 
+LEFT = ("recipient does not exist",)  # what a platform says when the person who wrote has left it: no answer can reach them
+
+
 def deliver(item: dict, reader, text: str, how: str, now: datetime) -> None:
-    """Send one answer and write down what happened. A refusal stays on the item and is raised."""
+    """Send one answer and write down what happened. A refusal stays on the item and is raised. When the
+    platform says the person is no longer there, the item is settled as gone: it stops waiting for me."""
     try:
         address = reader.send(item, text)
     except Exception as error:
         item["error"] = " ".join(str(error).split())[:200] or type(error).__name__
+        if any(words in item["error"].lower() for words in LEFT):
+            item.update({"status": "gone", "settled_at": now.isoformat()})
         raise
     item.pop("error", None)
     item.update({"status": "sent", "how": how, "sent_text": text, "sent_at": now.isoformat(), "sent_url": address})
@@ -651,6 +657,8 @@ def action(name: str) -> str:
             deliver(item, reader, text, "you", now)
         except Exception as error:
             save_state(state)
+            if item["status"] == "gone":  # the person left: nothing to try again, so this is an answer and not a failure
+                return f"That person is no longer on {label}, so no answer can reach them. Nothing was sent, and it no longer waits for you."
             raise ValueError(f"{label} did not take the answer: {item.get('error') or error}") from error
         save_state(state)
         return f"Sent on {label}."
