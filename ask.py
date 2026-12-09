@@ -51,6 +51,9 @@ computer has read the answer I can change it in Telegram; after that the message
 
 The questions and their answers are kept in modules/botfeed/asks.json (git-ignored); the key and the address
 of the Worker are botfeed.py's. An answer is kept 30 days, or until it is dropped.
+
+The other way round, what I pass on to the bot (a message forwarded to it, or pasted) comes here with the same
+feed: inbox.py keeps it.
 """
 from __future__ import annotations
 
@@ -66,6 +69,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import botfeed
+import inbox
 
 ASKS_FILE = botfeed.PRIVATE / "asks.json"
 # The bot's own limits (ASKS in src/bots/reachpilot-asks.js of the bots repository): what is over them it leaves out.
@@ -393,10 +397,14 @@ def sync(file: Path = ASKS_FILE, post=None, config: dict | None = None, now: dat
 
 def with_feed(feed: dict, worker: str, file: Path = ASKS_FILE, post=None) -> tuple[int, str]:
     """Sends a feed with the open questions and keeps the answers that come back. -> as botfeed.send.
-    This is how botfeed.py and appfeed.py send: an answer arrives with the next feed, nobody has to ask for it."""
-    status, said = (post or botfeed.send)(carried(feed, file), worker)
+    This is how botfeed.py and appfeed.py send: an answer arrives with the next feed, nobody has to ask for it.
+    The same feed names the messages I passed on to the bot that are kept here, and keeps those that come back (inbox.py)."""
+    shares = inbox.INBOX_FILE if file == ASKS_FILE else file.with_name("inbox.json")
+    status, said = (post or botfeed.send)(inbox.carried(carried(feed, file), shares), worker)
     for one in took(status, said, file)["new"]:
         botfeed.log(f"an answer came by the bot: {one['id']} = {one['text']}")
+    for name in inbox.took(status, said, shares)["new"]:
+        botfeed.log(f"a message came by the bot: {name}")
     return status, said
 
 
