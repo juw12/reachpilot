@@ -60,7 +60,7 @@ LATE_GRACE = timedelta(minutes=60)   # a lane is late when its time passed this 
 AWAKE_FIRST = timedelta(minutes=15)  # ... and the computer has been awake long enough to have run it
 TIMED_OUT = 124
 TEXT_MOST = 72
-ANSWER_MOST = 20000     # characters read of what the Worker says: it hands back the answers to this computer's questions (ask.py)
+ANSWER_MOST = 400000    # bytes read of what the Worker says: the answers to this computer's questions (ask.py) and the messages I passed on (inbox.py)
 CONFIG_DEFAULTS = {
     "worker": "",          # https://bots.<name>.workers.dev
     "computer": "",        # how the bot calls this computer; the host name when empty

@@ -6777,6 +6777,16 @@ check(ask_code == 0, "ask: its own checks pass" + ("" if ask_code == 0 else ": "
 check("ask.with_feed(feed, worker)" in Path(botfeed.__file__).read_text(encoding="utf-8") and "ask.with_feed(packed(feed), worker)" in Path(appfeed.__file__).read_text(encoding="utf-8"),
       "ask: both feeds carry the open questions and take the answers")
 
+# --- What I pass on to the bot (inbox.py): a message forwarded or pasted there comes to this computer with a feed.
+import inbox  # noqa: E402
+
+inbox_said = io.StringIO()
+with contextlib.redirect_stdout(inbox_said):
+    inbox_code = inbox.selftest()
+check(inbox_code == 0, "inbox: its own checks pass" + ("" if inbox_code == 0 else ": " + inbox_said.getvalue().strip()[:400]))
+check("inbox.carried(carried(feed, file), shares)" in Path(ask.__file__).read_text(encoding="utf-8") and botfeed.ANSWER_MOST >= 200000,
+      "inbox: every feed names the messages kept here, and the Worker's answer is read whole")
+
 # --- The To do page asks me through the bot (todoask.py): its buttons as questions, and the tap runs the button once.
 todoask_said = io.StringIO()
 with contextlib.redirect_stdout(todoask_said):
