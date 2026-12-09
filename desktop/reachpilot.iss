@@ -18,7 +18,7 @@
 #endif
 
 [Setup]
-AppId={{E81247BA-698B-569E-A6DE-E1E1C366EEFB}
+AppId={{3A2452DE-42FC-5A2C-8A72-73CAA8E45138}
 AppName=ReachPilot
 AppVersion={#AppVersion}
 AppVerName=ReachPilot {#AppVersion}
