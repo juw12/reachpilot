@@ -13,6 +13,11 @@ each scheduled lane, the things that are still open, and what the chats finished
 The feed also carries what this computer wants to know from me (ask.py): the bot asks it with buttons, and the
 button I tapped comes back in the Worker's answer to the next feed.
 
+The bot also says the days ahead (its /ahead, and by itself on Sunday evening and at the end of a month). For that
+each lane carries the times it is set to run at, read from its launchd plist, and the feed carries the things that
+are set for one day: modules/botfeed/dates.json, kept by hand or by an agent, [{"day": "YYYY-MM-DD", "text": "..."}]
+(a day without an episode, a check that runs once, a renewal). A day that is past is left out by itself.
+
 The feed is signed with a key made here on first use (modules/botfeed/key.json, mode 600, never committed). The
 Worker holds only the key's SHA-256, so nothing that leaves this computer can be used to feed the bot.
 
@@ -44,6 +49,7 @@ PRIVATE = CODE_DIR / "modules" / "botfeed"
 KEY_FILE = PRIVATE / "key.json"
 CONFIG_FILE = PRIVATE / "config.json"
 OPEN_FILE = PRIVATE / "open.json"
+DATES_FILE = PRIVATE / "dates.json"
 LAST_FILE = PRIVATE / "last_feed.json"
 LOG_FILE = CODE_DIR / "botfeed.log"
 AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
@@ -60,6 +66,8 @@ LATE_GRACE = timedelta(minutes=60)   # a lane is late when its time passed this 
 AWAKE_FIRST = timedelta(minutes=15)  # ... and the computer has been awake long enough to have run it
 TIMED_OUT = 124
 TEXT_MOST = 72
+PLAN_MOST = 8           # the times of one lane the bot keeps
+DATES_MOST = 40         # the things set for a day the bot keeps
 ANSWER_MOST = 400000    # bytes read of what the Worker says: the answers to this computer's questions (ask.py) and the messages I passed on (inbox.py)
 CONFIG_DEFAULTS = {
     "worker": "",          # https://bots.<name>.workers.dev
@@ -71,6 +79,7 @@ CONFIG_DEFAULTS = {
     "off_lanes": [],       # lanes that exist but do not run on this computer: ["Inbox"]
     "email_sent_logs": [], # sent_log.json files of an e-mail lane: {"emails": [{"date", "subject"}]}
     "shorts_states": ["data/shorts/*/state.json"],  # the state of each shorts channel; a * is filled in
+    "dates_files": [],     # more lists like modules/botfeed/dates.json, which another program writes: [{"day", "text"}]
     "todo_asks": True,     # the buttons of the To do page come to the bot as questions (todoask.py); false takes them back
 }
 
@@ -241,6 +250,37 @@ def previous_and_next(agent: dict, started: datetime | None, now: datetime) -> t
     return (None, None)
 
 
+def plan_of(agent: dict) -> list[dict]:
+    """The times a lane is set to run at, as the bot keeps them: [{"at": "06:30", "days": [1, 2]}], the days counted
+    from Sunday (0) and [] for every day, or [{"every": 30}] in minutes. What does not come round week by week
+    (a day of the month, a month, no hour) is not claimed: the bot would count runs that do not happen."""
+    calendar = agent.get("StartCalendarInterval")
+    if calendar:
+        days_at: dict[str, set] = {}
+        for entry in calendar if isinstance(calendar, list) else [calendar]:
+            if not isinstance(entry, dict) or "Hour" not in entry or "Day" in entry or "Month" in entry:
+                continue
+            try:
+                hour, minute = int(entry["Hour"]), int(entry.get("Minute", 0))
+                weekday = int(entry["Weekday"]) if "Weekday" in entry else None
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= hour <= 23 and 0 <= minute <= 59) or (weekday is not None and not 0 <= weekday <= 7):
+                continue
+            # launchd counts from Sunday, and takes 7 for Sunday too; no weekday is every day
+            days_at.setdefault(f"{hour:02d}:{minute:02d}", set()).add(None if weekday is None else weekday % 7)
+        plan = []
+        for at in sorted(days_at):
+            every_day = None in days_at[at] or len(days_at[at]) == 7
+            plan.append({"at": at, "days": [] if every_day else sorted(days_at[at])})
+        return plan[:PLAN_MOST]
+    try:
+        minutes = round(int(agent.get("StartInterval") or 0) / 60)
+    except (TypeError, ValueError):
+        return []
+    return [{"every": minutes}] if 1 <= minutes <= 1440 else []
+
+
 def lane_state(installed: bool, started: datetime | None, running: bool, exit_code: int | None, due: datetime | None,
                now: datetime, awake_since: datetime | None, interval: int = 0) -> str:
     """ok, failed, late, off or never, as the bot shows a lane."""
@@ -323,8 +363,10 @@ def read_lane(label: str, name: str, now: datetime, woke: datetime | None, resul
     state = lane_state(facts["loaded"], started, running, code, due, now, woke, int(agent.get("StartInterval") or 0))
     words = "running now" if running and state == "ok" else exit_words(code) if state == "failed" else \
         "did not run at its time" if state == "late" else "not loaded in launchd" if state == "off" else "" if state == "never" else result
-    return {"id": slug, "name": name, "state": state, "last": local_iso(started) if started else "",
+    lane = {"id": slug, "name": name, "state": state, "last": local_iso(started) if started else "",
             "next": clock_words(upcoming, now), "note": tidy(words, 44)}
+    plan = plan_of(agent)
+    return {**lane, "plan": plan} if plan else lane
 
 
 def lane_name(slug: str, names: dict) -> str:
@@ -391,6 +433,24 @@ def open_items(listed: list, state: dict, sessions: list[dict], today: date) -> 
     return items[:30]
 
 
+def dated_items(listed: list, today: date) -> list[dict]:
+    """The things set for one day (dates.json): from yesterday on, the earliest first; what is done or no day is left out."""
+    first = (today - timedelta(days=1)).isoformat()
+    items = []
+    for item in listed if isinstance(listed, list) else []:
+        if not isinstance(item, dict) or item.get("done"):
+            continue
+        day = str(item.get("day", "")).strip()
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            continue
+        text = tidy(item.get("text", ""))
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and day >= first and text:
+            items.append({"day": day, "text": text})
+    return sorted(items, key=lambda item: item["day"])[:DATES_MOST]
+
+
 def did_items(sessions: list[dict], today: date) -> list[dict]:
     """What the chats finished today and yesterday, the oldest first."""
     first = (today - timedelta(days=DID_DAYS - 1)).isoformat()
@@ -432,12 +492,18 @@ def collect(now: datetime | None = None) -> dict:
         "chatsDone": done, "chatsPartial": partial,
     }
     by_day = {day: {name: figures[name][day] for name in FIGURES} for day in days}
+    listed = []
+    for path in [DATES_FILE, *[Path(str(path)).expanduser() for path in config["dates_files"]]]:
+        found = read_json(path, [])
+        listed += found if isinstance(found, list) else []
+    dates = dated_items(listed, now.date())
     return {
         "computer": tidy(config["computer"] or platform.node().split(".")[0] or "computer", 24),
         "days": by_day,
         "lanes": read_lanes(config, now, by_day[days[0]], count_by_day(days, [row.get("at", "") for row in rows])[days[0]]),
         "open": open_items(read_json(OPEN_FILE, []), jobs, sessions, now.date()),
         "did": did_items(sessions, now.date()),
+        **({"dates": dates} if dates else {}),  # only when there are any: a bot before 0.82.0 does not know them
     }
 
 
@@ -554,6 +620,23 @@ def selftest() -> int:
     sunday = {"StartCalendarInterval": [{"Hour": 9, "Minute": 0, "Weekday": 0}]}
     check("a Sunday lane", previous_and_next(sunday, None, now), (datetime(2026, 11, 29, 9, 0), datetime(2026, 12, 6, 9, 0)))
     check("an interval lane", previous_and_next({"StartInterval": 1800}, datetime(2026, 12, 1, 8, 50), now), (datetime(2026, 12, 1, 8, 30), datetime(2026, 12, 1, 9, 20)))
+    check("the times of a daily lane", plan_of(daily), [{"at": "21:10", "days": []}])
+    check("the times of a Monday and Thursday lane", plan_of(weekly), [{"at": "21:50", "days": [1, 4]}])
+    check("the times of a Sunday lane, written as 0 or as 7", [plan_of(sunday), plan_of({"StartCalendarInterval": {"Hour": 6, "Minute": 30, "Weekday": 7}})],
+          [[{"at": "09:00", "days": [0]}], [{"at": "06:30", "days": [0]}]])
+    weekdays = {"StartCalendarInterval": [{"Hour": 6, "Minute": 30, "Weekday": day} for day in (5, 1, 3, 2, 4)] + [{"Hour": 9, "Minute": 0, "Weekday": 0}]}
+    check("two times in a week, each with its days", plan_of(weekdays), [{"at": "06:30", "days": [1, 2, 3, 4, 5]}, {"at": "09:00", "days": [0]}])
+    check("all seven days, or one entry without a weekday, is every day",
+          [plan_of({"StartCalendarInterval": [{"Hour": 7, "Minute": 5, "Weekday": day} for day in range(7)]}),
+           plan_of({"StartCalendarInterval": [{"Hour": 7, "Minute": 5, "Weekday": 2}, {"Hour": 7, "Minute": 5}]})],
+          [[{"at": "07:05", "days": []}]] * 2)
+    check("the times of an interval lane, in minutes", [plan_of({"StartInterval": 1800}), plan_of({"StartInterval": 7200}), plan_of({"StartInterval": 10})],
+          [[{"every": 30}], [{"every": 120}], []])
+    check("what does not come round week by week is not claimed",
+          [plan_of({"StartCalendarInterval": {"Minute": 15}}), plan_of({"StartCalendarInterval": {"Hour": 9, "Minute": 0, "Day": 1}}),
+           plan_of({"StartCalendarInterval": [{"Hour": 25, "Minute": 0}, {"Hour": 9, "Minute": 0, "Weekday": 9}, "broken", {"Hour": "nine"}]}),
+           plan_of({"RunAtLoad": True}), plan_of({"StartInterval": "often"})], [[], [], [], [], []])
+    check("a lane keeps eight times at most", len(plan_of({"StartCalendarInterval": [{"Hour": hour, "Minute": 0} for hour in range(12)]})), PLAN_MOST)
     due = datetime(2026, 11, 30, 21, 10)
     long_awake = datetime(2026, 12, 1, 7, 0)
     check("ran after its time", lane_state(True, datetime(2026, 11, 30, 21, 10, 5), False, 0, due, now, long_awake), "ok")
@@ -591,9 +674,27 @@ def selftest() -> int:
     check("what was done", [one["text"] for one in done], ["Port the keeper", "Partial: Fix the lane for (e-mail)"])
     check("a time carries its offset", bool(re.match(r"2026-11-30T20:00:00[+-]\d\d:\d\d$", done[0]["at"])), True)
 
+    set_days = [{"day": "2026-12-05", "text": "Seklik: channel review"}, {"day": "2026-11-30", "text": "Yesterday's check"},
+                {"day": "2026-11-29", "text": "Long past"}, {"day": "2026-12-01", "text": "Renewal for someone@example.com"},
+                {"day": "2026-12-03", "text": "Finished", "done": True}, {"day": "2026-13-45", "text": "No day"}, {"day": "soon", "text": "No day"},
+                {"day": "2026-12-02", "text": "  "}, {"text": "No day at all"}, "broken", {"day": "2026-12-02T09:00", "text": "A time, not a day"}]
+    check("what is set for a day", dated_items(set_days, date(2026, 12, 1)), [
+        {"day": "2026-11-30", "text": "Yesterday's check"}, {"day": "2026-12-01", "text": "Renewal for (e-mail)"},
+        {"day": "2026-12-05", "text": "Seklik: channel review"}])
+    check("a list of dates that is no list", [dated_items(None, date(2026, 12, 1)), dated_items({"day": "2026-12-05"}, date(2026, 12, 1))], [[], []])
+    crowded = [{"day": (date(2026, 12, 1) + timedelta(days=index % 60)).isoformat(), "text": f"date {index}"} for index in range(90)]
+    check("the earliest forty dates are sent", [len(dated_items(crowded, date(2026, 12, 1))), dated_items(crowded, date(2026, 12, 1))[-1]["day"]], [DATES_MOST, "2026-12-20"])
+
     feed = collect()
     text = json.dumps(feed, ensure_ascii=False)
-    check("the feed has its five parts", sorted(feed), ["computer", "days", "did", "lanes", "open"])
+    check("the feed has its five parts, and the dates when any are set", sorted(set(feed) - {"dates"}), ["computer", "days", "did", "lanes", "open"])
+    check("a lane's times are times the bot keeps", all(
+        isinstance(lane.get("plan", []), list) and 0 < len(lane.get("plan", [{}])) <= PLAN_MOST and all(
+            (set(one) == {"at", "days"} and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", one["at"]) and all(day in range(7) for day in one["days"]))
+            or (set(one) == {"every"} and 1 <= one["every"] <= 1440) for one in lane.get("plan", []))
+        for lane in feed["lanes"]), True)
+    check("the dates are days with a text that fits the bot", all(
+        re.fullmatch(r"\d{4}-\d{2}-\d{2}", item["day"]) and 0 < len(item["text"]) <= TEXT_MOST for item in feed.get("dates", [])), True)
     check("seven days, each with every figure", [len(feed["days"]), all(sorted(day) == sorted(FIGURES) for day in feed["days"].values())], [DAYS_SENT, True])
     check("no e-mail address in the feed", EMAIL.findall(text), [])
     check("no path in the feed", [found for found in PATH_LIKE.findall(text)], [])

@@ -300,9 +300,14 @@ def selftest() -> int:
         check("a feed names the questions and the messages kept, and takes the answer and the message", [status, sorted(bodies[0]), bodies[0]["shares"][-1], len(bodies[0]["shares"]), ask.answer_of("say", asks), have(file)[-1]],
               [200, ["asks", "days", "lanes", "shares"], "s611", 15, "Send", "s700"])
         check("the log names the message by its id, never by its words", [logged[-1], any("Words 700" in line for line in logged)], ["a message came by the bot: s700", False])
-        # What is old is forgotten, and only the newest are kept.
-        keep(read(file), file, noon + timedelta(days=KEPT_DAYS + 1))
-        check("after 60 days a message is forgotten", read(file), [])
+        # What is old is forgotten, and only the newest are kept. The message a feed brought is stamped by
+        # the real clock, not by `noon`, so its days are counted from its own stamp: counted from `noon` this
+        # check passed only while the real clock was before 10 Dec 2026 12:00.
+        stamped = botfeed.parse_time(read(file)[-1]["got"])
+        keep(read(file), file, stamped + timedelta(days=KEPT_DAYS - 1))
+        a_day_short = [one["id"] for one in read(file)][-1:]
+        keep(read(file), file, max(noon, stamped) + timedelta(days=KEPT_DAYS + 1))
+        check("after 60 days a message is forgotten, and a day before that it is not", [a_day_short, read(file)], [["s700"], []])
         many = [{"id": f"s{number}", "at": "", "text": "w", "from": "", "read": None, "said": "", "got": botfeed.local_iso(noon)} for number in range(1, KEPT_MOST + 6)]
         keep(many, file, noon)
         check("the newest are kept", [len(read(file)), read(file)[0]["id"], len(have(file))], [KEPT_MOST, "s6", KEPT_MOST])
