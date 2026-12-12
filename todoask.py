@@ -92,7 +92,7 @@ TRY_ITEM = {"priority": 0, "module": "ReachPilot", "title": "A try of the To do 
             "action": TRY_ACTION, "action_label": "Try it", "links": []}
 TRY_DONE = "It works: your tap came back to this computer and ran. Nothing was changed."
 UNSURE = "This computer stopped while it ran this. It may not have gone through: look in ReachPilot before you do it again."
-NOT_NEEDED = "Not needed any more: it was dealt with already."
+NOT_NEEDED = "Action no longer offered. Nothing ran; check the item in ReachPilot."
 
 
 # ---------------------------------------------------------------- the questions of a To do page
@@ -290,9 +290,14 @@ def act(state: dict, offered: set, run, now: datetime, asks_file: Path, keep_sta
                 entry["ran"] = {"at": stamp, "name": action, "code": 1, "line": NO_WORDS}
                 ask.tell(name, NO_WORDS, asks_file, now)
                 continue
+        if action is None and word != LATER:
+            line = "Choice no longer matches. Nothing ran; open the current To do item."
+            entry["ran"] = {"at": stamp, "name": "", "code": 1, "line": line}
+            ask.tell(name, line, asks_file, now)
+            continue
         if action is None:  # "Ask me tomorrow"
             entry["ran"] = {"at": stamp, "name": "", "code": 0, "line": ""}
-            ask.tell(name, "", asks_file, now)
+            ask.tell(name, "Deferred until tomorrow; nothing ran.", asks_file, now)
             continue
         if action not in offered:
             entry["ran"] = {"at": stamp, "name": action, "code": 0, "line": NOT_NEEDED}
@@ -431,6 +436,34 @@ def withdraw(state_file: Path = STATE_FILE, asks_file: Path = ask.ASKS_FILE, now
     return count
 
 
+def checked_runner(run, refresh, allowed):
+    """Run exactly once. Re-read the To do list before reporting success, never infer delivery."""
+    def checked(arguments):
+        code, message = run(arguments)
+        if code:
+            return code, message
+        action = arguments[0]
+        try:
+            latest = refresh()
+            if not isinstance(latest, list):
+                raise ValueError("No task list")
+            remaining = questions(latest, allowed)
+            still_open = any(
+                action in item["names"].values() or
+                (item.get("typed") and action.startswith(item["typed"]["name"]))
+                for item in remaining
+            )
+        except Exception:
+            return 0, "Ran once; could not verify. Check ReachPilot before trying again."
+        detail = str(message or "").strip()
+        if detail.lower() in ("done", "done.", "ok", "ok."):
+            detail = ""
+        if still_open:
+            return 0, ("Still open after one run. Review To do in ReachPilot before retrying. " + detail).strip()
+        return 0, ("No longer offered in To do. " + detail).strip()
+    return checked
+
+
 def run(look_every: timedelta | None = None, now: datetime | None = None) -> int:
     """A round on this computer's own To do page. look_every: read the page only when it was not read for this
     long, or when a tap waits (the task of its own, every 10 minutes); None reads it every time."""
@@ -464,7 +497,8 @@ def run(look_every: timedelta | None = None, now: datetime | None = None) -> int
         except Exception as problem:  # a page that cannot be read takes no question back and asks none
             botfeed.log(f"to do by the bot: the To do page could not be read: {type(problem).__name__}: {botfeed.tidy(problem, 160)}")
             return 1
-        result = a_round(*with_try(todo, hub.phone_allowed, phone_action.main), ask.sync, now)
+        checked = checked_runner(phone_action.main, lambda: dashboard.build_data()["hub"]["todo"], hub.phone_allowed)
+        result = a_round(*with_try(todo, hub.phone_allowed, checked), ask.sync, now)
     if result["ran"] or result["asked"] or result["back"]:
         botfeed.log(f"to do by the bot: {result['ran']} tap(s) acted on, {result['asked']} asked, {result['back']} taken back"
                     + (f", {result['held']} wait for my word on private words" if result["held"] else "")
@@ -837,6 +871,19 @@ def selftest() -> int:
     check("the private question fits the bot", [ask.made(WORDS_TEXT, [WORDS_YES, WORDS_NO], WORDS_ID)["id"], ask.whole(WORDS_TEXT)], [WORDS_ID, True])
     for failure in failures:
         print("FAILED " + failure)
+    executions = []
+    def once(args):
+        executions.append(args[0])
+        return 0, "Done."
+
+    pending = [{"title": "Review", "action": "review:one"}]
+    for snapshot, label in [(pending, "Still open"), ([], "No longer offered"), (None, "Ran once")]:
+        checked = checked_runner(once, lambda: snapshot, lambda name: True)
+        code, reason = checked(["review:one"])
+        check("receipt: " + label, [code, reason.startswith(label), "Done." in reason], [0, True, False])
+    check("verification never retries a request", len(executions), 3)
+    failed = checked_runner(lambda args: (1, "Unavailable"), lambda: [], lambda name: True)
+    check("errors are not converted to success", failed(["review:one"]), (1, "Unavailable"))
     print("todoask selftest: " + ("all checks passed" if not failures else f"{len(failures)} failed"))
     return 1 if failures else 0
 
