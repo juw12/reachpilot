@@ -79,6 +79,9 @@ import ask
 import botfeed
 
 ANSWERS = ("yes", "no", "reply", "bounced")
+# The task runs this without a console (pythonw). A console program it starts would open a window of
+# its own on the screen for as long as it runs, unless it is started with this flag.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 0x08000000 on Windows; refused on a Mac unless 0
 ROWS_MOST = 3000            # what the Worker keeps (ROWS_MOST in its reachpilot-jobs.js)
 CHARACTERS_MOST = 380000    # the Worker refuses a feed of more than 400,000 characters
 TASK_PATH = "\\ReachPilot\\"
@@ -215,7 +218,7 @@ def read_source(where: str):
         owner, repo, path = (where[len("github:"):].split("/", 2) + ["", ""])[:3]
         try:
             done = subprocess.run(["gh", "api", f"repos/{owner}/{repo}/contents/{path}", "-H", "Accept: application/vnd.github.raw"],
-                                  capture_output=True, timeout=90)
+                                  capture_output=True, timeout=90, creationflags=NO_WINDOW)
         except (OSError, subprocess.SubprocessError):
             return None
         if done.returncode != 0:
@@ -262,7 +265,7 @@ def write_source(where: str, text: str, message: str) -> bool | None:
     owner, repo, name = (where[len("github:"):].split("/", 2) + ["", ""])[:3]
     address = f"repos/{owner}/{repo}/contents/{name}"
     try:
-        asked = subprocess.run(["gh", "api", address], capture_output=True, timeout=90)
+        asked = subprocess.run(["gh", "api", address], capture_output=True, timeout=90, creationflags=NO_WINDOW)
         sha = ""
         if asked.returncode == 0:
             found = json.loads(asked.stdout.decode("utf-8"))
@@ -271,14 +274,16 @@ def write_source(where: str, text: str, message: str) -> bool | None:
             if had and had.decode("utf-8") == text:
                 return None
             if not had and sha:     # too large for this answer: ask for the words themselves
-                whole = subprocess.run(["gh", "api", address, "-H", "Accept: application/vnd.github.raw"], capture_output=True, timeout=90)
+                whole = subprocess.run(["gh", "api", address, "-H", "Accept: application/vnd.github.raw"], capture_output=True, timeout=90,
+                                       creationflags=NO_WINDOW)
                 if whole.returncode == 0 and whole.stdout.decode("utf-8") == text:
                     return None
         body = {"message": message, "content": base64.b64encode(text.encode("utf-8")).decode("ascii"), **({"sha": sha} if sha else {})}
         with tempfile.TemporaryDirectory() as folder:
             order = Path(folder) / "order.json"
             order.write_text(json.dumps(body), encoding="utf-8")
-            done = subprocess.run(["gh", "api", "-X", "PUT", address, "--input", str(order)], capture_output=True, timeout=180)
+            done = subprocess.run(["gh", "api", "-X", "PUT", address, "--input", str(order)], capture_output=True, timeout=180,
+                                  creationflags=NO_WINDOW)
         return done.returncode == 0
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
