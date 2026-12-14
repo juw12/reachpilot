@@ -70,7 +70,8 @@ def shown(path: str, names: re.Pattern) -> str:
 
 
 def git(root: Path, *arguments: str) -> bytes:
-    return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, check=True).stdout
+    return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, check=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout  # no console window
 
 
 def scan_files(root: Path, names: re.Pattern) -> list[str]:

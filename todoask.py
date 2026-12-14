@@ -547,7 +547,8 @@ def installed() -> bool:
             return machine.task_plist_path(MAC_TASK).exists()
         except Exception:
             return False
-    done = subprocess.run(["schtasks", "/Query", "/TN", TASK_PATH + TASK_NAME], capture_output=True, text=True)
+    done = subprocess.run(["schtasks", "/Query", "/TN", TASK_PATH + TASK_NAME], capture_output=True, text=True,
+                          creationflags=machine.NO_WINDOW)
     return done.returncode == 0
 
 

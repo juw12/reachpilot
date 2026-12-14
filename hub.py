@@ -2389,14 +2389,15 @@ def _readers_git(source: dict) -> str | None:
         folder.parent.mkdir(parents=True, exist_ok=True)
         if (folder / "HEAD").exists():
             done = subprocess.run(["git", "--git-dir", str(folder), "fetch", "--quiet", "--depth", "1", "origin",
-                                   source["branch"]], capture_output=True, timeout=60)
+                                   source["branch"]], capture_output=True, timeout=60, creationflags=NO_WINDOW)
         else:
             done = subprocess.run(["git", "clone", "--quiet", "--bare", "--single-branch", "--branch", source["branch"],
-                                   source["git"], str(folder)], capture_output=True, timeout=90)
+                                   source["git"], str(folder)], capture_output=True, timeout=90, creationflags=NO_WINDOW)
         if done.returncode != 0:
             return None
         shown = subprocess.run(["git", "--git-dir", str(folder), "show", f"{source['branch']}:{source['file']}"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                               creationflags=NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return None
     return shown.stdout if shown.returncode == 0 else None

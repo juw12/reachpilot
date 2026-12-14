@@ -6067,6 +6067,33 @@ check(machine.NO_WINDOW == getattr(subprocess, "CREATE_NO_WINDOW", 0)
       and (machine.NO_WINDOW == 0x08000000) == (sys.platform == "win32"),
       "mac: the flag that hides console windows is Windows' own there and 0 elsewhere, where any other value is refused")
 flag_run = subprocess.run([sys.executable, "-c", "print('ran')"], capture_output=True, text=True, creationflags=gh.CREATE_NO_WINDOW)
+
+
+def console_starts_without_the_flag(folder: Path) -> list[str]:
+    """Every place that starts gh, git, schtasks or taskkill without creationflags: started by a task that has
+    no console (pythonw), such a program opens a console window on the screen for as long as it runs."""
+    import ast
+
+    found = []
+    for path in sorted(folder.glob("*.py")):
+        if path.name == "selftest.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args
+                    and node.func.attr in ("run", "Popen", "check_output")
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"):
+                continue
+            first = node.args[0]
+            program = first.elts[0].value if isinstance(first, ast.List) and first.elts and isinstance(first.elts[0], ast.Constant) else None
+            if program in ("gh", "git", "schtasks", "taskkill") and not any(keyword.arg == "creationflags" for keyword in node.keywords):
+                found.append(f"{path.name}:{node.lineno} {program}")
+    return found
+
+
+unhidden_starts = console_starts_without_the_flag(code_folder)
+check(not unhidden_starts,
+      f"windows: gh, git, schtasks and taskkill are always started without a console window ({unhidden_starts}); "
+      "on 2026-12-14 the hourly applications feed opened a gh window on the screen for 10 seconds")
 check(flag_run.stdout.strip() == "ran", "mac: a program started the way GitHub is read starts on this system")
 windows_only_format = [path.name for path in sorted(code_folder.glob("*.py"))
                        if path.name not in ("selftest.py", "machine.py") and "%#d" in path.read_text(encoding="utf-8")]
