@@ -66,6 +66,7 @@ last read (the feed is hourly, the mailbox is read once a day), so no answer is 
 """
 from __future__ import annotations
 
+import platform
 import base64
 import json
 import re
@@ -971,6 +972,8 @@ def run() -> int:
     problem = keep_feed(feed)
     if problem:
         botfeed.log("applications: " + problem)
+    # How this computer's ReachPilot tasks stand, for the bot's one report of the day (17 Dec 2026).
+    feed["tasks"] = scheduled_tasks()
     # With this computer's open questions (ask.py); what I tapped in Telegram comes back with the answer.
     status, said = ask.with_feed(packed(feed), worker)
     if status == 200:
@@ -983,6 +986,58 @@ def run() -> int:
                503: "the Worker does not hold this feed's hash yet (python appfeed.py hash)", 403: "the Worker holds another hash than this key's"}
     botfeed.log(f"applications not fed ({status}): {reasons.get(status, botfeed.tidy(said, 120))}")
     return 0 if status in (0, 404, 503) else 1
+
+
+# ---------------------------------------------------------------- this computer's tasks, for the bot
+
+TASK_FOLDER = "\\ReachPilot\\"
+TASKS_MOST = 20
+# What Task Scheduler says when a task has not run yet, and while it runs (SCHED_S_TASK_HAS_NOT_RUN, _RUNNING).
+NOT_RUN_YET = 267011
+RUNNING = 267009
+LIST_TASKS = ("Get-ScheduledTask -TaskPath '\\ReachPilot\\' -ErrorAction SilentlyContinue | ForEach-Object { "
+              "$i = $_ | Get-ScheduledTaskInfo; [pscustomobject]@{ name = $_.TaskName; state = [string]$_.State; "
+              "result = [int64]$i.LastTaskResult; last = $i.LastRunTime.ToUniversalTime().ToString('o') } } | ConvertTo-Json -Compress")
+
+
+def task_rows(found) -> list[dict]:
+    """The tasks as the bot reads them: [{"name", "state": ok | failed | never | off, "last", "note"}]."""
+    if isinstance(found, dict):
+        found = [found]
+    rows = []
+    for task in found if isinstance(found, list) else []:
+        if not isinstance(task, dict) or not str(task.get("name", "")).strip():
+            continue
+        result = task.get("result")
+        last = str(task.get("last") or "")
+        never = result == NOT_RUN_YET or not last or last.startswith(("0001", "1899", "1999"))
+        if str(task.get("state", "")).lower() == "disabled":
+            state, note = "off", ""
+        elif never:
+            state, note, last = "never", "", ""
+        elif result in (0, RUNNING):
+            state, note = "ok", ""
+        else:
+            code = result if isinstance(result, int) else 0
+            state, note = "failed", f"exit 0x{code & 0xFFFFFFFF:X}"
+        rows.append({"name": botfeed.tidy(task["name"], 40), "state": state, "last": last[:19] + "Z" if last else "", "note": note})
+    return rows[:TASKS_MOST]
+
+
+def scheduled_tasks(runner=None) -> list[dict]:
+    """This computer's tasks under \\ReachPilot\\ in Task Scheduler; [] off Windows or when they cannot be read."""
+    if runner is None and platform.system() != "Windows":
+        return []
+    try:
+        if runner is None:
+            done = subprocess.run(["powershell", "-NoProfile", "-Command", LIST_TASKS], capture_output=True, text=True, timeout=60,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            text = done.stdout
+        else:
+            text = runner()
+        return task_rows(json.loads(text)) if text.strip() else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
 
 
 # ---------------------------------------------------------------- offline checks
@@ -1275,6 +1330,21 @@ def selftest() -> int:
     one_row = len(json.dumps([many[1].get(name, "") for name in ROW])) + 2
     check("a feed too long for the Worker is cut the same way", [len(fitted(many, characters=200 + 6 * one_row + 4)[0]), fitted(many)[1]], [6, 0])     # + 4: the two rows that say "no"
     check("with answers only, the oldest go", [row["day"][-2:] for row in fitted([{**row, "answer": "no"} for row in many], most=6)[0]], ["03", "04", "05", "06", "07", "08"])
+    found = [{"name": "Applications feed", "state": "Ready", "result": 0, "last": "2026-12-17T09:00:00.0000000Z"},
+             {"name": "To do by the bot", "state": "Running", "result": RUNNING, "last": "2026-12-17T09:10:00.0000000Z"},
+             {"name": "AAVSO forum follow-up", "state": "Ready", "result": NOT_RUN_YET, "last": "1999-11-30T00:00:00.0000000Z"},
+             {"name": "Old lane", "state": "Disabled", "result": 0, "last": "2026-12-01T00:00:00.0000000Z"},
+             {"name": "Broken lane", "state": "Ready", "result": -2147024894, "last": "2026-12-17T08:00:00.0000000Z"},
+             {"name": "  ", "state": "Ready"}, "broken"]
+    check("this computer's tasks as the bot reads them", task_rows(found), [
+        {"name": "Applications feed", "state": "ok", "last": "2026-12-17T09:00:00Z", "note": ""},
+        {"name": "To do by the bot", "state": "ok", "last": "2026-12-17T09:10:00Z", "note": ""},
+        {"name": "AAVSO forum follow-up", "state": "never", "last": "", "note": ""},
+        {"name": "Old lane", "state": "off", "last": "2026-12-01T00:00:00Z", "note": ""},
+        {"name": "Broken lane", "state": "failed", "last": "2026-12-17T08:00:00Z", "note": "exit 0x80070002"}])
+    check("one task alone (ConvertTo-Json gives no list), and nothing read", [task_rows(found[0])[0]["state"], task_rows(None), scheduled_tasks(lambda: ""), scheduled_tasks(lambda: "not json")],
+          ["ok", [], [], []])
+    check("twenty tasks at most", len(task_rows([{"name": f"T{n}", "result": 0, "last": "2026-12-17T09:00:00Z"} for n in range(30)])), TASKS_MOST)
     for failure in failures:
         print("FAILED", failure)
     print("ALL PASSED" if not failures else f"{len(failures)} FAILED")
