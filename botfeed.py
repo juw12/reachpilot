@@ -153,6 +153,28 @@ def application_figures(days: list[str], state: dict) -> tuple[dict, dict]:
     return applied, needs
 
 
+BOARD_SITES = {"linkedin": "LinkedIn", "jobstreet": "JobStreet", "indeed": "Indeed"}
+
+
+def board_figures(days: list[str], state: dict) -> dict:
+    """The job boards lane (modules/jobs/board_apply_state.json: LinkedIn Easy Apply, JobStreet Quick Apply, Indeed
+    Apply): sent and stopped at a question only the owner can answer, by day, and today's sends by site."""
+    jobs = state.get("jobs") if isinstance(state, dict) else None
+    entries = [entry for entry in jobs.values() if isinstance(entry, dict)] if isinstance(jobs, dict) else []
+    applied = count_by_day(days, [entry.get("at", "") for entry in entries if entry.get("status") == "applied"])
+    needs = count_by_day(days, [entry.get("at", "") for entry in entries if entry.get("status") == "needs_you"])
+    sites: dict[str, int] = {}
+    for entry in entries:
+        if entry.get("status") == "applied" and day_of(entry.get("at", "")) == days[0]:
+            name = BOARD_SITES.get(str(entry.get("site", "")), str(entry.get("site", "")) or "board")
+            sites[name] = sites.get(name, 0) + 1
+    waiting = {f"board:{key}": {"status": "needs_you", "date": str(entry.get("at", ""))[:10],
+                                "company": entry.get("company", "")}
+               for key, entry in (jobs.items() if isinstance(jobs, dict) else []) if isinstance(entry, dict)
+               and entry.get("status") == "needs_you"}
+    return {"applied": applied, "needsYou": needs, "sites": sites, "waiting": waiting}
+
+
 def email_figures(days: list[str], log_rows: list[dict], sent_logs: list[dict]) -> tuple[dict, dict]:
     """E-mails sent with an application, and the follow-ups among those the e-mail lane sent."""
     stamps = [row.get("at", "") for row in log_rows]
@@ -377,11 +399,19 @@ def many(count: int, one: str, more: str = "") -> str:
     return f"{count} {one if count == 1 else (more or one + 's')}"
 
 
-def lane_results(today: dict, own_emails: int = 0) -> dict:
-    """What came of a lane today, in a few words, for the lanes whose figures say it."""
+def lane_results(today: dict, own_emails: int = 0, boards: dict | None = None) -> dict:
+    """What came of a lane today, in a few words, for the lanes whose figures say it. The day's applications are
+    both lanes'; boards (today's sends and stops of the job boards lane) are said on that lane's line."""
     results = {}
-    if today["applied"] or today["needsYou"]:
-        results["auto-apply"] = f"{today['applied']} sent, {many(today['needsYou'], 'needs you', 'need you')} today"
+    boards = boards or {}
+    board_sent, board_needs = int(boards.get("applied", 0)), int(boards.get("needsYou", 0))
+    own_sent, own_needs = today["applied"] - board_sent, today["needsYou"] - board_needs
+    if own_sent or own_needs:
+        results["auto-apply"] = f"{own_sent} sent, {many(own_needs, 'needs you', 'need you')} today"
+    if board_sent or board_needs:
+        sites = ", ".join(f"{name} {count}" for name, count in sorted((boards.get("sites") or {}).items()))
+        results["board-apply"] = (f"{board_sent} sent" + (f" ({sites})" if sites else "")
+                                  + f", {many(board_needs, 'needs you', 'need you')} today")
     if own_emails:
         results["email-applications"] = f"{many(own_emails, 'e-mail')} sent today"
     if today["roles"]:
@@ -395,9 +425,9 @@ def lane_results(today: dict, own_emails: int = 0) -> dict:
     return results
 
 
-def read_lanes(config: dict, now: datetime, today: dict, own_emails: int = 0) -> list[dict]:
+def read_lanes(config: dict, now: datetime, today: dict, own_emails: int = 0, boards: dict | None = None) -> list[dict]:
     woke = awake_since()
-    results = lane_results(today, own_emails)
+    results = lane_results(today, own_emails, boards)
     lanes = []
     for path in sorted(AGENTS_DIR.glob(f"{LABEL_PREFIX}*.plist")):
         slug = path.stem[len(LABEL_PREFIX):]
@@ -467,6 +497,9 @@ def collect(now: datetime | None = None) -> dict:
     days = last_days(now.date(), DAYS_SENT)
     jobs = read_json(CODE_DIR / "modules" / "jobs" / "digest_apply_state.json", {})
     applied, needs = application_figures(days, jobs)
+    boards = board_figures(days, read_json(CODE_DIR / "modules" / "jobs" / "board_apply_state.json", {}))
+    applied = {day: applied[day] + boards["applied"][day] for day in days}
+    needs = {day: needs[day] + boards["needsYou"][day] for day in days}
     rows = []
     try:
         with open(CODE_DIR / "modules" / "email_apply" / "applications_log.csv", newline="", encoding="utf-8-sig", errors="replace") as handle:
@@ -500,8 +533,11 @@ def collect(now: datetime | None = None) -> dict:
     return {
         "computer": tidy(config["computer"] or platform.node().split(".")[0] or "computer", 24),
         "days": by_day,
-        "lanes": read_lanes(config, now, by_day[days[0]], count_by_day(days, [row.get("at", "") for row in rows])[days[0]]),
-        "open": open_items(read_json(OPEN_FILE, []), jobs, sessions, now.date()),
+        "lanes": read_lanes(config, now, by_day[days[0]], count_by_day(days, [row.get("at", "") for row in rows])[days[0]],
+                            {"applied": boards["applied"][days[0]], "needsYou": boards["needsYou"][days[0]],
+                             "sites": boards["sites"]}),
+        "open": open_items(read_json(OPEN_FILE, []), {**(jobs if isinstance(jobs, dict) else {}), **boards["waiting"]},
+                           sessions, now.date()),
         "did": did_items(sessions, now.date()),
         **({"dates": dates} if dates else {}),  # only when there are any: a bot before 0.82.0 does not know them
     }
@@ -670,6 +706,22 @@ def selftest() -> int:
     check("what came of a lane", lane_results({**dict.fromkeys(FIGURES, 0), "applied": 9, "needsYou": 1, "roles": 1, "posts": 2}, 1),
           {"auto-apply": "9 sent, 1 needs you today", "email-applications": "1 e-mail sent today", "big-tech-watch": "1 new role today",
            "linkedin-posts": "2 posts out today"})
+    board_state = {"jobs": {"linkedin:1": {"site": "linkedin", "status": "applied", "at": "2026-12-01T21:50:00", "company": "A"},
+                            "linkedin:2": {"site": "linkedin", "status": "applied", "at": "2026-12-01T21:52:00", "company": "B"},
+                            "jobstreet:3": {"site": "jobstreet", "status": "applied", "at": "2026-12-01T21:55:00", "company": "C"},
+                            "jobstreet:4": {"site": "jobstreet", "status": "needs_you", "at": "2026-12-01T21:58:00", "company": "D"},
+                            "indeed:5": {"site": "indeed", "status": "later", "at": "2026-12-01T22:00:00"},
+                            "linkedin:6": {"site": "linkedin", "status": "applied", "at": "2026-11-30T21:50:00"}}}
+    boards = board_figures(days, board_state)
+    check("the job boards by day", (boards["applied"], boards["needsYou"]),
+          ({"2026-12-01": 3, "2026-11-30": 1}, {"2026-12-01": 1, "2026-11-30": 0}))
+    check("the job boards by site today", boards["sites"], {"LinkedIn": 2, "JobStreet": 1})
+    check("the job boards wait for him", list(boards["waiting"]), ["board:jobstreet:4"])
+    check("a broken boards file", board_figures(days, {"jobs": "x"})["applied"], {"2026-12-01": 0, "2026-11-30": 0})
+    check("both job lanes on their own lines",
+          lane_results({**dict.fromkeys(FIGURES, 0), "applied": 5, "needsYou": 2}, 0,
+                       {"applied": 3, "needsYou": 1, "sites": boards["sites"]}),
+          {"auto-apply": "2 sent, 1 needs you today", "board-apply": "3 sent (JobStreet 1, LinkedIn 2), 1 needs you today"})
     done = did_items(sessions, date(2026, 12, 1))
     check("what was done", [one["text"] for one in done], ["Port the keeper", "Partial: Fix the lane for (e-mail)"])
     check("a time carries its offset", bool(re.match(r"2026-11-30T20:00:00[+-]\d\d:\d\d$", done[0]["at"])), True)
