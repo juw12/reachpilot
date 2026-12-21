@@ -80,6 +80,7 @@ CONFIG_DEFAULTS = {
     "email_sent_logs": [], # sent_log.json files of an e-mail lane: {"emails": [{"date", "subject"}]}
     "shorts_states": ["data/shorts/*/state.json"],  # the state of each shorts channel; a * is filled in
     "dates_files": [],     # more lists like modules/botfeed/dates.json, which another program writes: [{"day", "text"}]
+    "linkedin_drafts": {},  # opt in locally: enabled, first_name, ranked roles [{titles: [...], proof, question}]
     "todo_asks": True,     # the buttons of the To do page come to the bot as questions (todoask.py); false takes them back
 }
 
@@ -173,6 +174,90 @@ def board_figures(days: list[str], state: dict) -> dict:
                for key, entry in (jobs.items() if isinstance(jobs, dict) else []) if isinstance(entry, dict)
                and entry.get("status") == "needs_you"}
     return {"applied": applied, "needsYou": needs, "sites": sites, "waiting": waiting}
+
+
+# Drafts for the owner's existing morning report, never for a messaging API. Personal
+# evidence and role preferences stay in the untracked local configuration. No page fetch,
+# poster lookup, employer DMs, questions, approvals, or changes to application state.
+DRAFT_BLOCKED = re.compile(
+    r"[\x00-\x1f\x7f@<>\ud800-\udfff\u200b-\u200f\u202a-\u202e\u2066-\u2069]|://|\bwww\.|"
+    r"\b\w+\.[A-Za-z]{2,}\b|\d{7,}|\b(?:ignore previous|do not contact|no outreach)\b", re.I)
+
+
+def draft_field(value, limit: int) -> str:
+    """No untrusted links, personal contact details, control characters or shortened claims."""
+    if not isinstance(value, str) or len(value) > limit or DRAFT_BLOCKED.search(value):
+        return ""
+    line = " ".join(value.split())
+    return line if tidy(line, limit) == line else ""
+
+
+def linkedin_drafts(state: dict, config: dict, now: datetime) -> list[dict]:
+    """Up to three confirmed roles per day for today and yesterday. Selection is stable across
+    repeated feeds. One per company, with distinct role families first; the bot shows only
+    yesterday's in its existing once-per-day report to the private owner."""
+    jobs = state.get("jobs") if isinstance(state, dict) else None
+    rules = config.get("roles") if isinstance(config, dict) else None
+    if not isinstance(jobs, dict) or not isinstance(rules, list) or config.get("enabled") is not True:
+        return []
+    signer = draft_field(config.get("first_name"), 25)
+    if not signer:
+        return []
+    profiles = []
+    for rule in rules[:30]:
+        if not isinstance(rule, dict) or not isinstance(rule.get("titles"), list):
+            continue
+        phrases = [re.escape(term.strip()) for term in rule["titles"][:25]
+                   if isinstance(term, str) and term.strip() and len(term) <= 60]
+        proof = draft_field(rule.get("proof"), 140)
+        question = draft_field(rule.get("question"), 110)
+        if phrases and proof and question:
+            match = re.compile(r"(?<!\w)(?:" + "|".join(phrases) + r")(?!\w)", re.I)
+            profiles.append((match, proof, question))
+    if not profiles:
+        return []
+    by_day = {day: [] for day in last_days(now.date(), 2)}
+    for uid, row in jobs.items():
+        key = re.fullmatch(r"linkedin:([1-9][0-9]{5,14})", str(uid))
+        if not key or not isinstance(row, dict) or row.get("site") != "linkedin":
+            continue
+        if row.get("status") != "applied" or row.get("detail") != "confirmation seen" or row.get("rehearsal"):
+            continue
+        job = key.group(1)
+        url = str(row.get("url") or "").split("?", 1)[0].rstrip("/")
+        if url not in (f"https://www.linkedin.com/jobs/view/{job}", f"https://linkedin.com/jobs/view/{job}"):
+            continue
+        stamp = row.get("at")
+        if not isinstance(stamp, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d", stamp):
+            continue
+        when = parse_time(stamp)
+        if not when or when > now or stamp[:10] not in by_day:
+            continue
+        title = draft_field(row.get("title"), 90)
+        company = draft_field(row.get("company"), 70)
+        employer = re.sub(r"[\W_]+", "", company.casefold())
+        if not title or not employer or employer in {"confidential", "unknown", "privateadvertiser"}:
+            continue
+        for rank, (pattern, proof, question) in enumerate(profiles):
+            if pattern.search(title):
+                text = f"Hi, I applied for the {title} role at {company}. {proof} {question} Thanks, {signer}"
+                if len(text.encode("utf-16-le")) <= 720:
+                    by_day[stamp[:10]].append((rank, employer, job, text))
+                break
+    result = []
+    for day, ranked in by_day.items():
+        companies = set()
+        categories = set()
+        ranked.sort()
+        while ranked and len(companies) < 3:
+            best = next((index for index, entry in enumerate(ranked) if entry[0] not in categories), 0)
+            category, employer, job, text = ranked.pop(best)
+            if employer in companies:
+                continue
+            categories.add(category)
+            companies.add(employer)
+            result.append({"day": day, "job": job, "text": text})
+    return result
 
 
 def email_figures(days: list[str], log_rows: list[dict], sent_logs: list[dict]) -> tuple[dict, dict]:
@@ -497,7 +582,9 @@ def collect(now: datetime | None = None) -> dict:
     days = last_days(now.date(), DAYS_SENT)
     jobs = read_json(CODE_DIR / "modules" / "jobs" / "digest_apply_state.json", {})
     applied, needs = application_figures(days, jobs)
-    boards = board_figures(days, read_json(CODE_DIR / "modules" / "jobs" / "board_apply_state.json", {}))
+    board_state = read_json(CODE_DIR / "modules" / "jobs" / "board_apply_state.json", {})
+    boards = board_figures(days, board_state)
+    drafts = linkedin_drafts(board_state, config.get("linkedin_drafts"), now)
     applied = {day: applied[day] + boards["applied"][day] for day in days}
     needs = {day: needs[day] + boards["needsYou"][day] for day in days}
     rows = []
@@ -533,6 +620,7 @@ def collect(now: datetime | None = None) -> dict:
     return {
         "computer": tidy(config["computer"] or platform.node().split(".")[0] or "computer", 24),
         "days": by_day,
+        **({"linkedinDrafts": drafts} if drafts else {}),
         "lanes": read_lanes(config, now, by_day[days[0]], count_by_day(days, [row.get("at", "") for row in rows])[days[0]],
                             {"applied": boards["applied"][days[0]], "needsYou": boards["needsYou"][days[0]],
                              "sites": boards["sites"]}),
@@ -649,6 +737,41 @@ def selftest() -> int:
     check("tidy cuts", [len(tidy("word " * 40)) <= TEXT_MOST, tidy("word " * 40).endswith("\u2026"), tidy("a\n b\t c")], [True, True, "a b c"])
 
     now = datetime(2026, 12, 1, 9, 0)  # a Tuesday
+    # Fictitious inputs only: no live documents, websites, messages or application state writes.
+    profile = {"enabled": True, "first_name": "Sam", "roles": [
+        {"titles": ["design engineer"], "proof": "I prototype parts.", "question": "What will I design?"},
+        {"titles": ["test engineer"], "proof": "I verify assemblies.", "question": "What will I test?"}]}
+    def sample(number, **edits):
+        return {"site": "linkedin", "status": "applied", "detail": "confirmation seen",
+                "at": "2026-12-01T08:10:00", "company": "Model Works", "title": "Design Engineer",
+                "url": f"https://www.linkedin.com/jobs/view/{number}/?source=private", **edits}
+
+    sample_rows = {"jobs": {"linkedin:710001": sample(710001), "linkedin:710002": sample(710002, company="Model-Works"),
+                            "linkedin:710003": sample(710003, company="Test Lab", title="Test Engineer"),
+                            "linkedin:710004": sample(710004, company="Parts", at="2026-11-30T21:44:00")}}
+    before = json.dumps(sample_rows)
+    made = linkedin_drafts(sample_rows, profile, now)
+    check("only one per company and day; distinct proofs", [(r["day"], r["job"]) for r in made],
+          [(days[0], "710001"), (days[0], "710003"), (days[1], "710004")])
+    check("uses position and private proof only", [entry["text"] for entry in made[:2]], [
+        "Hi, I applied for the Design Engineer role at Model Works. I prototype parts. What will I design? Thanks, Sam",
+        "Hi, I applied for the Test Engineer role at Test Lab. I verify assemblies. What will I test? Thanks, Sam"])
+    check("repeated feeds stable and read-only", [linkedin_drafts(sample_rows, profile, now), json.dumps(sample_rows)], [made, before])
+    check("off when not configured", [linkedin_drafts(sample_rows, setting, now)
+                                      for setting in (None, {}, {**profile, "enabled": False}, {**profile, "roles": []})], [[]] * 4)
+    for changes in ({"status": "needs_you"}, {"status": "already"}, {"status": "later"}, {"detail": "no confirmation"},
+                    {"rehearsal": True}, {"site": "jobstreet"}, {"at": "2026-12-01T20:15:00"}, {"at": "2026-11-29T10:04:00"},
+                    {"at": "broken"}, {"url": "https://www.linkedin.com/jobs/view/1234567/"},
+                    {"url": "https://example.org/jobs/view/710001/"}, {"company": "a@invalid.org"}, {"company": "https://example.org"},
+                    {"company": "Line\nfeed"}, {"title": "Accountant"}, {"title": "Design Engineer\u202etest"},
+                    {"company": "Unknown"}, {"company": 54}, {"title": "Design Engineer " + "a" * 80}):
+        check("reject bad or unconfirmed record " + repr(changes),
+              linkedin_drafts({"jobs": {"linkedin:710001": sample(710001, **changes)}}, profile, now), [])
+    pile = {"linkedin:" + str(n): sample(n, company=f"Company {n}") for n in range(720000, 720008)}
+    check("three strong matches, no more", len(linkedin_drafts({"jobs": pile}, profile, now)), 3)
+    check("malformed state never produces a draft", [linkedin_drafts(row, profile, now) for row in
+          (None, [], {"jobs": []}, {"jobs": {"linkedin:710001": "bad"}})], [[], [], [], []])
+
     daily = {"StartCalendarInterval": {"Hour": 21, "Minute": 10}}
     check("a daily lane", previous_and_next(daily, None, now), (datetime(2026, 11, 30, 21, 10), datetime(2026, 12, 1, 21, 10)))
     weekly = {"StartCalendarInterval": [{"Hour": 21, "Minute": 50, "Weekday": 1}, {"Hour": 21, "Minute": 50, "Weekday": 4}]}
