@@ -862,7 +862,19 @@ def selftest() -> int:
 
     feed = collect()
     text = json.dumps(feed, ensure_ascii=False)
-    check("the feed has its five parts, and the dates when any are set", sorted(set(feed) - {"dates"}), ["computer", "days", "did", "lanes", "open"])
+    check("the five required parts, plus only optional dates and confirmed drafts",
+          sorted(set(feed) - {"dates", "linkedinDrafts"}), ["computer", "days", "did", "lanes", "open"])
+    if "linkedinDrafts" in feed:
+        batch = feed["linkedinDrafts"]
+        opt_in = load_config().get("linkedin_drafts")
+        check("a draft batch requires an explicit opt-in", isinstance(opt_in, dict) and opt_in.get("enabled") is True, True)
+        check("only the job number, date and short message can leave in a draft", isinstance(batch, list)
+              and 0 < len(batch) <= 6 and all(isinstance(item, dict) and set(item) == {"job", "day", "text"}
+              and re.fullmatch(r"[1-9][0-9]{5,14}", item["job"]) and item["day"] in list(feed["days"])[:2]
+              and len(item["text"].encode("utf-16-le")) <= 720 and item["text"].startswith("Hi, I applied for the ")
+              and not DRAFT_BLOCKED.search(item["text"]) for item in batch), True)
+        check("unique jobs in the feed", len({item["job"] for item in batch}), len(batch))
+        check("at most three drafts per day", all(sum(item["day"] == day for item in batch) <= 3 for day in feed["days"]), True)
     check("a lane's times are times the bot keeps", all(
         isinstance(lane.get("plan", []), list) and 0 < len(lane.get("plan", [{}])) <= PLAN_MOST and all(
             (set(one) == {"at", "days"} and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", one["at"]) and all(day in range(7) for day in one["days"]))
