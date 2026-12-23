@@ -201,6 +201,45 @@ finally:
 ignored_files = (Path(__file__).parent / ".gitignore").read_text(encoding="utf-8").split()
 check("config.local.json" in ignored_files, "config: config.local.json is git-ignored, so its names are never committed")
 
+# 3D work goes out only after a Blender pass: a repository with 3D files and no receipt is left out until it has one
+for pass_paths, pass_wanted in (
+    (["README.md", "app.js", "assets/three-ways.png", "js/threejs-notes.md"], False),
+    (["index.html", "vendor/three.module.min.js"], True),
+    (["lab/vendor/three.global.js"], True),
+    (["art/Fox.GLB"], True),
+    (["art/fox.glb", "vendor/three.module.js", ".blender-pass/receipt.json"], False),
+    (["art/fox.glb", "docs/.blender-pass/receipt.json"], True),
+):
+    check(gh.needs_blender_pass(pass_paths) == pass_wanted,
+          f"blender pass: {'held' if pass_wanted else 'free'} with {pass_paths}")
+pass_db = sqlite3.connect(":memory:")
+pass_db.execute("CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT)")
+pass_trees = {"flat": ["app.js"], "cube": ["three.min.js"], "gem": ["gem.glb", ".blender-pass/receipt.json"], "fog": None}
+pass_asked = []
+
+
+def pass_listing(path, raw=False):
+    pass_name = path.split("/")[2]
+    pass_asked.append(pass_name)
+    pass_files = pass_trees[pass_name]
+    return None if pass_files is None else {"tree": [{"path": file, "type": "blob"} for file in pass_files]}
+
+
+pass_repos = [{"name": name, "pushed_at": "1", "default_branch": "main"} for name in pass_trees]
+with mock.patch("github_source.gh_api", side_effect=pass_listing):
+    pass_first = [repo["name"] for repo in autopilot.with_blender_pass("someone", pass_db, pass_repos)]
+    pass_first_asked, pass_asked[:] = list(pass_asked), []
+    pass_second = [repo["name"] for repo in autopilot.with_blender_pass("someone", pass_db, pass_repos)]
+    pass_second_asked, pass_asked[:] = list(pass_asked), []
+    pass_trees["cube"] = ["three.min.js", ".blender-pass/receipt.json"]
+    pass_repos[1]["pushed_at"] = "2"
+    pass_third = [repo["name"] for repo in autopilot.with_blender_pass("someone", pass_db, pass_repos)]
+check(pass_first == ["flat", "gem"] and pass_first_asked == ["flat", "cube", "gem", "fog"],
+      f"blender pass: 3D without a receipt is left out, and so is a repo whose files GitHub does not list ({pass_first})")
+check(pass_second == ["flat", "gem"] and pass_second_asked == ["fog"],
+      f"blender pass: an unchanged repo is not asked for again, an unanswered one is ({pass_second_asked})")
+check(pass_third == ["flat", "cube", "gem"], f"blender pass: the repo comes back with its receipt ({pass_third})")
+
 # leakcheck: a private repository name never reaches this public repository, and a hit never prints the name
 import leakcheck  # noqa: E402
 import subprocess as leak_subprocess  # noqa: E402

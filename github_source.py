@@ -212,6 +212,25 @@ def list_public_repos(user: str, exclude: list[str]) -> list[dict]:
     ]
 
 
+# 3D work goes out only after it was opened and checked in Blender. The record of that check lies in the repository.
+BLENDER_RECEIPT = ".blender-pass/receipt.json"
+MODEL_FILE = re.compile(r"\.(blend|glb|gltf|obj|stl|fbx|ply|dae|usd[acz]?|3mf|3ds|abc|vrm)$", re.IGNORECASE)
+THREE_JS = re.compile(r"(^|/)three(\.\w+)*\.[mc]?js$", re.IGNORECASE)
+
+
+def repo_paths(user: str, repo: dict) -> list[str] | None:
+    """Every file on the default branch, or None when GitHub did not list them all."""
+    listing = gh_api(f"repos/{user}/{repo['name']}/git/trees/{repo.get('default_branch') or 'main'}?recursive=1")
+    if not isinstance(listing, dict) or not isinstance(listing.get("tree"), list) or listing.get("truncated"):
+        return None
+    return [entry["path"] for entry in listing["tree"] if entry.get("type") == "blob"]
+
+
+def needs_blender_pass(paths: list[str]) -> bool:
+    """True for a repository that holds 3D models or Three.js, but no record of a Blender pass."""
+    return BLENDER_RECEIPT not in paths and any(MODEL_FILE.search(path) or THREE_JS.search(path) for path in paths)
+
+
 def _clean_markdown(text: str) -> str:
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)

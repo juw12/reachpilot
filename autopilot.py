@@ -208,6 +208,33 @@ def posts_this_week(db, now: datetime) -> int:
 
 # ------------------------------------------------------------------ GitHub sync
 
+def with_blender_pass(user: str, db, repos: list[dict]) -> list[dict]:
+    """Leaves out repositories with 3D files that have no Blender pass on their default branch.
+
+    The answer is kept together with the time of the last push, so an unchanged repository costs no request.
+    A repository whose files GitHub does not list waits for the next run.
+    """
+    known = json.loads(kv_get(db, "blender_pass", "{}"))
+    answers, eligible = {}, []
+    for repo in repos:
+        name, pushed = repo["name"], repo["pushed_at"]
+        if known.get(name, [None])[0] == pushed:
+            held = known[name][1]
+        else:
+            paths = gh.repo_paths(user, repo)
+            if paths is None:
+                log.warning("GitHub did not list the files of %s; it waits for the next run", name)
+                continue
+            held = gh.needs_blender_pass(paths)
+            if held:
+                log.info("%s has 3D files but no %s: nothing goes out about it", name, gh.BLENDER_RECEIPT)
+        answers[name] = [pushed, held]
+        if not held:
+            eligible.append(repo)
+    kv_set(db, "blender_pass", json.dumps(answers))
+    return eligible
+
+
 def sync_github(config: dict, db, force: bool = False) -> dict[str, gh.RepoFacts]:
     """Returns facts for all eligible repos; records new repos/releases as events."""
     user = config["github_user"]
@@ -215,6 +242,7 @@ def sync_github(config: dict, db, force: bool = False) -> dict[str, gh.RepoFacts
     if not repos:
         log.warning("GitHub returned no repos (offline or gh not authenticated)")
         return {}
+    repos = with_blender_pass(user, db, repos)
     first_sync = db.execute("SELECT COUNT(*) FROM repos").fetchone()[0] == 0
     known = {row[0]: row for row in db.execute("SELECT name, first_seen, pushed_at, release_tag FROM repos")}
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
