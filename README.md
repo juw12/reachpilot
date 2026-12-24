@@ -332,6 +332,11 @@ A repository whose name should not appear in this repository (a private one, for
 git-ignored `config.local.json` instead of `config.json`: `{"exclude_repos": ["its-name"]}`. Only that list is
 read from the file.
 
+**3D work waits for Blender.** A repository with 3D models or Three.js on its default branch is left out of the posts
+until `.blender-pass/receipt.json` is there too, the record that its 3D files were opened and checked in Blender. It
+comes back by itself with the push that adds the record. Three.js that a page only loads from another site is not
+seen; exclude such a repository by name.
+
 **Leak check.** `python leakcheck.py --history` looks for the name of every private repository of the last patent
 scan in the tracked files and in every commit, and ends with an error when it finds one. It prints the place (a
 file and a line, or a commit), never the name. The same check runs in CI against the repository secret
