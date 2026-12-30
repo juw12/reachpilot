@@ -66,6 +66,7 @@ last read (the feed is hourly, the mailbox is read once a day), so no answer is 
 """
 from __future__ import annotations
 
+import os
 import platform
 import base64
 import json
@@ -93,7 +94,7 @@ WAITS_DAYS = 30             # what a person asked for longer ago than this is no
 ASKED_MOST = 140
 SOURCE_DEFAULTS = {"sent_log": "", "jobs_index": "", "open_applications": "", "mail_seen": "", "places": "", "replies": "",
                    "email_applications": "", "portal_applications": ""}
-NOT_READ = ("feed_copy", "publish")   # named beside the sources: where this computer's feed and applog.py write
+NOT_READ = ("feed_copy", "publish", "inbox_start")   # named beside the sources: where this computer's feed and applog.py write
 BESIDE_REPLIES = ("places", "email_applications", "portal_applications")   # written where the replies file is
 FEED_FILE = botfeed.PRIVATE / "applications.json"   # the rows as they were last collected, or last fetched from the copy
 FEED_COPY_NAME = "applications_feed.json"
@@ -967,6 +968,36 @@ def stages(file: Path = STAGES_FILE) -> list[dict]:
             for one in (listed if isinstance(listed, list) else [])[:40] if isinstance(one, dict) and one.get("company") and one.get("text")]
 
 
+INBOX_LATE_S = 3600         # the mail reader looks every ten minutes: silent for this long, it is started again
+
+
+def inbox_of(state) -> dict:
+    """What the mail reader (Titip Autopilot: the file named "mail_seen") left unread for me: {"on", "at": when it
+    last looked, "unread": how many, "mails": [[sender, subject, day]]}; {} where it does not say."""
+    if not isinstance(state, dict) or not isinstance(state.get("unread"), list):
+        return {}
+    mails = []
+    for text in state["unread"]:
+        parts = [part.strip() for part in re.sub(r"^unread, ", "", str(text)).replace("has attachment, ", "").split(" , ")]
+        if len(parts) >= 3:
+            mails.append([botfeed.tidy(parts[0], 30), botfeed.tidy(parts[1], 60), botfeed.tidy(parts[2], 12)])
+    looked = state.get("lastCheck")
+    return {"on": bool(state.get("on")), "at": int(looked) if isinstance(looked, (int, float)) else 0, "unread": len(state["unread"]), "mails": mails[:12]}
+
+
+def wake_reader(state, start: str, now: float, launch=None) -> bool:
+    """Starts the mail reader again when it is switched on and has not looked for an hour. start: the program or
+    link named as "inbox_start"; one that runs already takes a second start for nothing."""
+    looked = state.get("lastCheck") if isinstance(state, dict) else None
+    if not start or not isinstance(looked, (int, float)) or not state.get("on") or now - looked < INBOX_LATE_S:
+        return False
+    try:
+        (launch or os.startfile)(start)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
 def with_stages(rows: list[dict], known: list[dict]) -> list[dict]:
     """The rows, where one at a company that is closed waits for nobody any more."""
     closed = {one["company"].lower() for one in known if one["closed"]}
@@ -1006,6 +1037,13 @@ def run() -> int:
     known = stages()
     feed["applications"] = with_stages(feed["applications"], known)
     problem = keep_feed(feed)
+    sources = named_sources(config)
+    reader = read_source(sources["mail_seen"])
+    inbox = inbox_of(reader)
+    if inbox:
+        feed["inbox"] = inbox
+    if wake_reader(reader, str(sources.get("inbox_start") or ""), datetime.now().timestamp()):
+        botfeed.log("applications: the mail reader had been silent for an hour and was started again")
     if known:
         feed["stages"] = known
     if problem:
@@ -1394,6 +1432,13 @@ def selftest() -> int:
         check("a feed that lost rows to a source it could not read does not replace the good one",
               [shrunk({"applications": [{}] * 2}, ["sent_log"], kept_file), shrunk({"applications": [{}] * 2}, [], kept_file),
                shrunk({"applications": [{}] * 6}, ["places"], kept_file), shrunk({"applications": []}, ["replies"], Path(folder) / "none.json")], [3, 0, 0, 0])
+    left = {"on": True, "lastCheck": 1000, "unread": ["unread, Google , Security alert , 23 Dec , A new sign-in", "unread, Ann 3 , Re: Offer , has attachment, 16:42 , Hi", "odd"]}
+    check("what is left unread", inbox_of(left), {"on": True, "at": 1000, "unread": 3, "mails": [["Google", "Security alert", "23 Dec"], ["Ann 3", "Re: Offer", "16:42"]]})
+    check("no mail reader, or an older one", [inbox_of(None), inbox_of({"on": True})], [{}, {}])
+    started = []
+    check("a silent mail reader is started again, one that looks or is switched off is not",
+          [wake_reader(left, "reader.lnk", now, started.append) for now in (1000 + INBOX_LATE_S, 1060)] + [wake_reader({**left, "on": False}, "reader.lnk", 99999, started.append), wake_reader(left, "", 99999, started.append), len(started)],
+          [True, False, False, False, 1])
     check("a refusal in other words", [bool(NO.search(words)) for words in ("we have decided to proceed with other profiles that more closely align",
           "This role currently considers Singaporeans or PR only at the moment", "We would like to proceed with your application")], [True, True, False])
     for failure in failures:
