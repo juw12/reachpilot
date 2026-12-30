@@ -956,6 +956,23 @@ def card(rows: list[dict]) -> dict:
                                key=lambda one: one["day"], reverse=True)[:CARD_ROWS]}
 
 
+STAGES_FILE = botfeed.PRIVATE / "stages.json"
+
+
+def stages(file: Path = STAGES_FILE) -> list[dict]:
+    """Where an application stands that no mail tells of ("interview done, dropped by me"), from a list kept by
+    hand: [{"company", "text", "closed": true when nothing waits there any more}]."""
+    listed = botfeed.read_json(file, [])
+    return [{"company": botfeed.tidy(one.get("company") or "", 40), "text": botfeed.tidy(one.get("text") or "", 70), "closed": bool(one.get("closed"))}
+            for one in (listed if isinstance(listed, list) else [])[:40] if isinstance(one, dict) and one.get("company") and one.get("text")]
+
+
+def with_stages(rows: list[dict], known: list[dict]) -> list[dict]:
+    """The rows, where one at a company that is closed waits for nobody any more."""
+    closed = {one["company"].lower() for one in known if one["closed"]}
+    return [{**row, "waits": "", "asked": ""} if row.get("waits") and row["company"].lower() in closed else row for row in rows]
+
+
 def shrunk(feed: dict, missing: list[str], file: Path = FEED_FILE) -> int:
     """How many rows the feed lost because a source could not be read; 0 when it may replace the one before."""
     kept = botfeed.read_json(file, {})
@@ -986,7 +1003,11 @@ def run() -> int:
     if not feed["applications"]:
         botfeed.log("applications: no row to send; nothing sent")
         return 0 if len(missing) < 2 else 1
+    known = stages()
+    feed["applications"] = with_stages(feed["applications"], known)
     problem = keep_feed(feed)
+    if known:
+        feed["stages"] = known
     if problem:
         botfeed.log("applications: " + problem)
     # How this computer's ReachPilot tasks stand, for the bot's one report of the day (17 Dec 2026).
@@ -1363,6 +1384,11 @@ def selftest() -> int:
           ["ok", [], [], []])
     check("twenty tasks at most", len(task_rows([{"name": f"T{n}", "result": 0, "last": "2026-12-17T09:00:00Z"} for n in range(30)])), TASKS_MOST)
     with tempfile.TemporaryDirectory() as folder:
+        stage_file = Path(folder) / "stages.json"
+        stage_file.write_text(json.dumps([{"company": "Acme", "text": "interview done, dropped", "closed": True}, {"company": "No text"}, "x"]), encoding="utf-8")
+        check("where an application stands, by hand", [stages(stage_file), stages(Path(folder) / "none.json")],
+              [[{"company": "Acme", "text": "interview done, dropped", "closed": True}], []])
+        check("a closed company waits for nobody", [row["waits"] for row in with_stages([{"company": "ACME", "waits": "answer", "asked": "?"}, {"company": "Bee", "waits": "answer", "asked": "?"}], stages(stage_file))], ["", "answer"])
         kept_file = Path(folder) / "applications.json"
         kept_file.write_text(json.dumps({"applications": [{}] * 5}), encoding="utf-8")
         check("a feed that lost rows to a source it could not read does not replace the good one",

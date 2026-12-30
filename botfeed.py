@@ -246,6 +246,30 @@ def tail_of(path: Path, most: int = 400000) -> str:
         return ""
 
 
+APPLIED_MOST = 240      # the applications of today and yesterday that are named in the feed
+
+
+def applied_rows(days: list[str], jobs: dict, state: dict, mail_rows: list[dict]) -> tuple[list[list[str]], dict[str, int]]:
+    """(each application of today and yesterday as [day, site, company, position, place], the newest day first;
+    how many went out on each site in all). By e-mail it is the bot's own applications that count, so that total is
+    not here."""
+    import applog
+
+    made, _ = applog.portal_applications(jobs, [], applog.read_tracker(applog.JOBS_DIR / "jobs_tracker.xlsx"))
+    boards = state.get("jobs") if isinstance(state, dict) else None
+    boards = [one for one in boards.values() if isinstance(one, dict) and one.get("status") == "applied"] if isinstance(boards, dict) else []
+    every = [(day_of(one.get("at", "")), BOARD_SITES.get(str(one.get("site", "")), tidy(one.get("site") or "board", 20)),
+              one.get("company"), one.get("title"), one.get("location")) for one in boards]
+    every += [(one["day"], "Company sites", one["company"], one["position"], one.get("place") or one.get("where")) for one in made]
+    totals: dict[str, int] = {}
+    for row in every:
+        totals[row[1]] = totals.get(row[1], 0) + 1
+    every += [(day_of(row.get("at", "")), "E-mail", row.get("company"), row.get("title"), row.get("region")) for row in mail_rows]
+    rows = [[day, site, tidy(company or "", 40), tidy(position or "", 60), tidy(place or "", 28)]
+            for day, site, company, position, place in every if day in days[:2]]
+    return sorted(rows, key=lambda row: (days.index(row[0]), row[1], row[2]))[:APPLIED_MOST], totals
+
+
 def board_figures(days: list[str], state: dict) -> dict:
     """The job boards lane (modules/jobs/board_apply_state.json: LinkedIn Easy Apply, JobStreet Quick Apply, Indeed
     Apply): sent and stopped at a question only the owner can answer, by day, and today's sends by site."""
@@ -685,6 +709,7 @@ def collect(now: datetime | None = None) -> dict:
             rows = list(csv.DictReader(handle))
     except OSError:
         pass
+    applied_list, totals = applied_rows(days, jobs, board_state, rows)
     emails, follow_ups = email_figures(days, rows, [read_json(Path(path).expanduser(), {}) for path in config["email_sent_logs"]])
     roles = []
     try:
@@ -715,6 +740,8 @@ def collect(now: datetime | None = None) -> dict:
         **({"linkedinDrafts": drafts} if drafts else {}),
         **({"sites": sites} if sites else {}),
         **({"siteNotes": reasons} if reasons else {}),
+        **({"applied": applied_list} if applied_list else {}),
+        **({"totals": totals} if totals else {}),
         "lanes": read_lanes(config, now, by_day[days[0]], count_by_day(days, [row.get("at", "") for row in rows])[days[0]],
                             {"applied": boards["applied"][days[0]], "needsYou": boards["needsYou"][days[0]],
                              "sites": boards["sites"]}),
@@ -973,6 +1000,15 @@ def selftest() -> int:
            "2026-11-30": {"LinkedIn": "3 tried, mostly: TimeoutError: slow"}})
     check("a day without a run, and no log", [board_reasons(days, counts, "Board apply 2026-12-01 10:15\n")["2026-11-30"], board_reasons(days, counts, "")],
           [{"LinkedIn": "no run that day"}, {}])
+    named = applied_rows(days, {"workday:acme:R12345": {"status": "applied", "date": "2026-12-01", "company": "Acme", "title": "Engineer", "url": ""}},
+                         {"jobs": {"linkedin:1": {"site": "linkedin", "status": "applied", "at": "2026-11-30T10:00:00", "company": "Bee", "title": "Tester", "location": "Batam"},
+                                   "linkedin:2": {"site": "linkedin", "status": "applied", "at": "2026-10-01T10:00:00", "company": "Old"},
+                                   "linkedin:3": {"site": "linkedin", "status": "later", "at": "2026-12-01T10:00:00", "company": "Not sent"}}},
+                         [{"at": "2026-12-01T22:00:00", "company": "Mail Co", "title": "Designer", "region": "Johor"}])
+    check("every application of two days by name", [row for row in named[0] if row[2] in ("Acme", "Bee", "Mail Co", "Old", "Not sent")],
+          [["2026-12-01", "Company sites", "Acme", "Engineer", ""], ["2026-12-01", "E-mail", "Mail Co", "Designer", "Johor"],
+           ["2026-11-30", "LinkedIn", "Bee", "Tester", "Batam"]])
+    check("and the total of a board", named[1]["LinkedIn"], 2)
     check("no boards lane, no sites", site_figures(days, {}, {}), {})
     check("the job boards wait for him", list(boards["waiting"]), ["board:jobstreet:4"])
     check("a broken boards file", board_figures(days, {"jobs": "x"})["applied"], {"2026-12-01": 0, "2026-11-30": 0})
@@ -1004,7 +1040,7 @@ def selftest() -> int:
     feed = collect()
     text = json.dumps(feed, ensure_ascii=False)
     check("the five required parts, plus only optional dates and confirmed drafts",
-          sorted(set(feed) - {"dates", "linkedinDrafts", "sites", "siteNotes"}), ["computer", "days", "did", "lanes", "open"])
+          sorted(set(feed) - {"dates", "linkedinDrafts", "sites", "siteNotes", "applied", "totals"}), ["computer", "days", "did", "lanes", "open"])
     if "linkedinDrafts" in feed:
         batch = feed["linkedinDrafts"]
         opt_in = load_config().get("linkedin_drafts")
