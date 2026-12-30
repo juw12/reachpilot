@@ -118,7 +118,7 @@ FAMILY_RULES = tuple((name, re.compile(rule)) for name, rule in FAMILIES)
 
 # What a refusal says, and what an invitation says. A mail that says both is a refusal.
 NO = re.compile(r"regret to inform|not (?:to )?mov(?:e|ing) forward|not (?:been )?selected|unsuccessful|will not be (?:proceeding|moving|progressing)"
-                r"|other candidates|position has been filled|unable to (?:offer|proceed)|not be able to offer|decided not to"
+                r"|other candidates|(?:proceed|move forward) with other (?:profiles|applicants)|consider(?:s|ing)? (?:only )?singaporeans?|position has been filled|unable to (?:offer|proceed)|not be able to offer|decided not to"
                 r"|unfortunate|sad to inform|not suitable|will not proceed|only open (?:for|to)|need singaporean|singapore citizens|citizens and (?:permanent|prs?\b)"
                 r"|priority (?:is|will be|shall be)?\s?(?:given )?to\b[^.]{0,60}\b(?:locals?|citizens?|nationals?|malaysians?|singaporeans?|indonesians?|thais?|vietnamese|filipinos?)\b"
                 r"|\b(?:only|must be|require) (?:for |to )?(?:an? )?(?:local |native )?(?:malaysians?|singaporeans?|thais?|vietnamese|citizens?|locals)\b"
@@ -1394,6 +1394,8 @@ def selftest() -> int:
         check("a feed that lost rows to a source it could not read does not replace the good one",
               [shrunk({"applications": [{}] * 2}, ["sent_log"], kept_file), shrunk({"applications": [{}] * 2}, [], kept_file),
                shrunk({"applications": [{}] * 6}, ["places"], kept_file), shrunk({"applications": []}, ["replies"], Path(folder) / "none.json")], [3, 0, 0, 0])
+    check("a refusal in other words", [bool(NO.search(words)) for words in ("we have decided to proceed with other profiles that more closely align",
+          "This role currently considers Singaporeans or PR only at the moment", "We would like to proceed with your application")], [True, True, False])
     for failure in failures:
         print("FAILED", failure)
     print("ALL PASSED" if not failures else f"{len(failures)} FAILED")
