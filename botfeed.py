@@ -183,6 +183,69 @@ def site_figures(days: list[str], company_sites: dict[str, int], state: dict) ->
     return found
 
 
+BOARD_LOW = 5       # fewer than this from a job board in a day: the report says why
+BOARD_RUN = re.compile(r"^Board apply (\d{4}-\d{2}-\d{2}) \d{2}:\d{2}(.*)$")
+BOARD_STOP = re.compile(r"not signed in|signed out|signed in as|security check|captcha|did not load|daily limit reached|takes no more today"
+                        r"|asks for a sign-in|search stopped|nothing is sent from it", re.I)
+BOARD_TRY = re.compile(r"^  (\S.*?)\s+(LinkedIn|JobStreet) - .*?: ([^:]*(?:: .*)?)$")
+
+
+def board_reasons(days: list[str], sites: dict, log_text: str) -> dict:
+    """Why a job board sent next to nothing today or yesterday, {day: {site: words}}, from the boards lane's own log:
+    what stopped it (signed out, a check, a page that did not load), else what most of its tries ended with, else
+    that it found no job or did not run. Only for a site under BOARD_LOW; {} without a log."""
+    if not log_text:
+        return {}
+    runs: dict[str, list[str]] = {}
+    day = ""
+    for line in log_text.splitlines():
+        head = BOARD_RUN.match(line)
+        if head:
+            day = "" if "dry run" in head.group(2) else head.group(1)
+            if day:
+                runs.setdefault(day, [])
+        elif day and line.strip():
+            runs[day].append(line)
+    found: dict[str, dict[str, str]] = {}
+    for one in days[:2]:
+        for site in ("LinkedIn", "JobStreet"):
+            if one not in sites or sites[one].get(site, 0) >= BOARD_LOW:
+                continue
+            lines = runs.get(one)
+            if lines is None:
+                if one != days[0]:
+                    found.setdefault(one, {})[site] = "no run that day"
+                continue
+            own = [line.strip()[len(site):].strip() for line in lines if line.strip().startswith(site + " ") and " - " not in line[:30]]
+            stops = [words for words in own if BOARD_STOP.search(words)]
+            tries = [(match.group(1), match.group(3)) for match in map(BOARD_TRY.match, lines)
+                     if match and match.group(2) == site and match.group(1) != "trying" and match.group(1) != "APPLIED"]
+            whole = [line.strip() for line in lines if re.match(r"  (?:not started|time is up|the browser closed|.*the browser closed a second)", line)]
+            if stops:
+                words = stops[-1]
+            elif tries:
+                ends = [end[:60] for _, end in tries]
+                common = max(set(ends), key=ends.count)
+                words = f"{len(tries)} tried, mostly: {common}"
+            elif whole:
+                words = whole[-1]
+            else:
+                looked = [words for words in own if "to look at" in words]
+                words = looked[-1] if looked else "nothing in its log"
+            found.setdefault(one, {})[site] = tidy(words, 90)
+    return found
+
+
+def tail_of(path: Path, most: int = 400000) -> str:
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            handle.seek(max(0, handle.tell() - most))
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
 def board_figures(days: list[str], state: dict) -> dict:
     """The job boards lane (modules/jobs/board_apply_state.json: LinkedIn Easy Apply, JobStreet Quick Apply, Indeed
     Apply): sent and stopped at a question only the owner can answer, by day, and today's sends by site."""
@@ -613,6 +676,7 @@ def collect(now: datetime | None = None) -> dict:
     boards = board_figures(days, board_state)
     drafts = linkedin_drafts(board_state, config.get("linkedin_drafts"), now)
     sites = site_figures(days, applied, board_state)
+    reasons = board_reasons(days, sites, tail_of(CODE_DIR / "modules" / "jobs" / "logs" / "board_apply.log"))
     applied = {day: applied[day] + boards["applied"][day] for day in days}
     needs = {day: needs[day] + boards["needsYou"][day] for day in days}
     rows = []
@@ -650,6 +714,7 @@ def collect(now: datetime | None = None) -> dict:
         "days": by_day,
         **({"linkedinDrafts": drafts} if drafts else {}),
         **({"sites": sites} if sites else {}),
+        **({"siteNotes": reasons} if reasons else {}),
         "lanes": read_lanes(config, now, by_day[days[0]], count_by_day(days, [row.get("at", "") for row in rows])[days[0]],
                             {"applied": boards["applied"][days[0]], "needsYou": boards["needsYou"][days[0]],
                              "sites": boards["sites"]}),
@@ -898,6 +963,16 @@ def selftest() -> int:
     check("the job boards by site today", boards["sites"], {"LinkedIn": 2, "JobStreet": 1})
     check("each site by day, a site with nothing is a 0", site_figures(days, {"2026-12-01": 4}, board_state),
           {"2026-12-01": {"LinkedIn": 2, "JobStreet": 1, "Company sites": 4}, "2026-11-30": {"LinkedIn": 1, "JobStreet": 0, "Company sites": 0}})
+    counts = {"2026-12-01": {"LinkedIn": 0, "JobStreet": 0}, "2026-11-30": {"LinkedIn": 2, "JobStreet": 9}}
+    board_log = "\n".join(["Board apply 2026-11-30 10:15", "  LinkedIn   3 job(s) to look at; 0 sent today, limit 35",
+        "  trying        LinkedIn - A - Engineer (Batam)", "  later         LinkedIn - A - Engineer: TimeoutError: slow", "  later         LinkedIn - B - Engineer: TimeoutError: slow",
+        "  needs_you     LinkedIn - C - Engineer: a question", "", "Board apply 2026-12-01 09:00 (dry run: nothing is sent)", "  JobStreet  did not load: Error", "",
+        "Board apply 2026-12-01 10:15", "  LinkedIn   not signed in: run 'python board_apply.py --login' once", "  JobStreet  0 job(s) to look at; 0 sent today, limit 30"])
+    check("why a job board sent next to nothing", board_reasons(days, counts, board_log),
+          {"2026-12-01": {"LinkedIn": "not signed in: run 'python board_apply.py --login' once", "JobStreet": "0 job(s) to look at; 0 sent today, limit 30"},
+           "2026-11-30": {"LinkedIn": "3 tried, mostly: TimeoutError: slow"}})
+    check("a day without a run, and no log", [board_reasons(days, counts, "Board apply 2026-12-01 10:15\n")["2026-11-30"], board_reasons(days, counts, "")],
+          [{"LinkedIn": "no run that day"}, {}])
     check("no boards lane, no sites", site_figures(days, {}, {}), {})
     check("the job boards wait for him", list(boards["waiting"]), ["board:jobstreet:4"])
     check("a broken boards file", board_figures(days, {"jobs": "x"})["applied"], {"2026-12-01": 0, "2026-11-30": 0})
@@ -929,7 +1004,7 @@ def selftest() -> int:
     feed = collect()
     text = json.dumps(feed, ensure_ascii=False)
     check("the five required parts, plus only optional dates and confirmed drafts",
-          sorted(set(feed) - {"dates", "linkedinDrafts", "sites"}), ["computer", "days", "did", "lanes", "open"])
+          sorted(set(feed) - {"dates", "linkedinDrafts", "sites", "siteNotes"}), ["computer", "days", "did", "lanes", "open"])
     if "linkedinDrafts" in feed:
         batch = feed["linkedinDrafts"]
         opt_in = load_config().get("linkedin_drafts")
