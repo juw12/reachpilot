@@ -790,6 +790,9 @@ def collect(sources: dict | None = None, today: date | None = None) -> dict:
     config = botfeed.load_config()
     read = sources if sources is not None else {name: read_source(where) for name, where in named_sources(config).items() if name not in NOT_READ}
     missing = [name for name in ("sent_log", "mail_seen") if read.get(name) is None]
+    if sources is None:     # what is named and could not be read: with fewer rows than before, the feed is not whole
+        named = named_sources(config)
+        missing += [name for name in ("replies", *BESIDE_REPLIES) if str(named.get(name) or "").strip() and read.get(name) is None]
     seen = read.get("mail_seen") if isinstance(read.get("mail_seen"), dict) else {}
     seen = seen.get("seen") if isinstance(seen.get("seen"), dict) else {}
     mails = []
@@ -953,7 +956,17 @@ def card(rows: list[dict]) -> dict:
                                key=lambda one: one["day"], reverse=True)[:CARD_ROWS]}
 
 
+def shrunk(feed: dict, missing: list[str], file: Path = FEED_FILE) -> int:
+    """How many rows the feed lost because a source could not be read; 0 when it may replace the one before."""
+    kept = botfeed.read_json(file, {})
+    had = len(kept.get("applications") or []) if isinstance(kept, dict) else 0
+    return max(0, had - len(feed["applications"])) if missing else 0
+
+
 def run() -> int:
+    way = botfeed.find_way_out()
+    if way:
+        botfeed.log("applications: the internet is reached through the office proxy")
     config = botfeed.load_config()
     worker = str(config["worker"]).strip()
     if not re.match(r"https://[\w.-]+/?$", worker):
@@ -966,6 +979,10 @@ def run() -> int:
         botfeed.log("applications: could not read " + ", ".join(missing))
     if left_out:
         botfeed.log(f"applications: {left_out} of the oldest rows left out, the Worker keeps {ROWS_MOST} rows or {CHARACTERS_MOST} characters")
+    lost = shrunk(feed, missing)
+    if lost:
+        botfeed.log(f"applications: {lost} rows fewer than before because of that; the last good ones stay, nothing sent")
+        return 1
     if not feed["applications"]:
         botfeed.log("applications: no row to send; nothing sent")
         return 0 if len(missing) < 2 else 1
@@ -985,7 +1002,7 @@ def run() -> int:
     reasons = {0: "the Worker could not be reached", 404: "the Worker has no feed address yet (not deployed)",
                503: "the Worker does not hold this feed's hash yet (python appfeed.py hash)", 403: "the Worker holds another hash than this key's"}
     botfeed.log(f"applications not fed ({status}): {reasons.get(status, botfeed.tidy(said, 120))}")
-    return 0 if status in (0, 404, 503) else 1
+    return 0 if status in (404, 503) else 1     # not reached is a failure: the task says so
 
 
 # ---------------------------------------------------------------- this computer's tasks, for the bot
@@ -1345,6 +1362,12 @@ def selftest() -> int:
     check("one task alone (ConvertTo-Json gives no list), and nothing read", [task_rows(found[0])[0]["state"], task_rows(None), scheduled_tasks(lambda: ""), scheduled_tasks(lambda: "not json")],
           ["ok", [], [], []])
     check("twenty tasks at most", len(task_rows([{"name": f"T{n}", "result": 0, "last": "2026-12-17T09:00:00Z"} for n in range(30)])), TASKS_MOST)
+    with tempfile.TemporaryDirectory() as folder:
+        kept_file = Path(folder) / "applications.json"
+        kept_file.write_text(json.dumps({"applications": [{}] * 5}), encoding="utf-8")
+        check("a feed that lost rows to a source it could not read does not replace the good one",
+              [shrunk({"applications": [{}] * 2}, ["sent_log"], kept_file), shrunk({"applications": [{}] * 2}, [], kept_file),
+               shrunk({"applications": [{}] * 6}, ["places"], kept_file), shrunk({"applications": []}, ["replies"], Path(folder) / "none.json")], [3, 0, 0, 0])
     for failure in failures:
         print("FAILED", failure)
     print("ALL PASSED" if not failures else f"{len(failures)} FAILED")
@@ -1374,6 +1397,7 @@ Get-ScheduledTask -TaskPath '{TASK_PATH}' -TaskName '{TASK_NAME}' | Select-Objec
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command in ("show", "rows"):
+        botfeed.find_way_out()
         made = collect()
         print(figures(made))
         if made["missing"]:
@@ -1384,6 +1408,7 @@ if __name__ == "__main__":
             print(json.dumps(made["applications"], ensure_ascii=False, indent=1))
         sys.exit(0)
     if command == "answers":
+        botfeed.find_way_out()
         print("\n".join(review(read_source(named_sources(botfeed.load_config())["replies"]))))
         sys.exit(0)
     if command == "hash":

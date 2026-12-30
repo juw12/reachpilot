@@ -157,6 +157,32 @@ def application_figures(days: list[str], state: dict) -> tuple[dict, dict]:
 BOARD_SITES = {"linkedin": "LinkedIn", "jobstreet": "JobStreet", "indeed": "Indeed"}
 
 
+def company_site_figures(days: list[str], jobs: dict) -> dict[str, int]:
+    """Applications made on company sites, by day. The digest's state alone misses those that only the tracker
+    has (Greenhouse, Lever, SmartRecruiters: 29 Dec 2026, 10 were made and the bot said 2), so both are read, as
+    applog.py reads them: each application once."""
+    import applog  # here, not at the top: applog.py reads the paths through this file
+
+    made, _ = applog.portal_applications(jobs, [], applog.read_tracker(applog.JOBS_DIR / "jobs_tracker.xlsx"))
+    counted, known = count_by_day(days, [one["day"] for one in made]), application_figures(days, jobs)[0]
+    return {day: max(counted[day], known[day]) for day in days}
+
+
+def site_figures(days: list[str], company_sites: dict[str, int], state: dict) -> dict:
+    """What went out today and yesterday on each site, {day: {site: count}}. LinkedIn, JobStreet and the company
+    sites are named with a 0 too: a site that stopped is what the owner has to see. {} without a boards lane."""
+    jobs = state.get("jobs") if isinstance(state, dict) else None
+    if not isinstance(jobs, dict):
+        return {}
+    found = {day: {"LinkedIn": 0, "JobStreet": 0, "Company sites": company_sites.get(day, 0)} for day in days[:2]}
+    for entry in jobs.values():
+        day = day_of(entry.get("at", "")) if isinstance(entry, dict) and entry.get("status") == "applied" else ""
+        if day in found:
+            name = BOARD_SITES.get(str(entry.get("site", "")), tidy(entry.get("site") or "board", 20))
+            found[day][name] = found[day].get(name, 0) + 1
+    return found
+
+
 def board_figures(days: list[str], state: dict) -> dict:
     """The job boards lane (modules/jobs/board_apply_state.json: LinkedIn Easy Apply, JobStreet Quick Apply, Indeed
     Apply): sent and stopped at a question only the owner can answer, by day, and today's sends by site."""
@@ -581,10 +607,12 @@ def collect(now: datetime | None = None) -> dict:
     config = load_config()
     days = last_days(now.date(), DAYS_SENT)
     jobs = read_json(CODE_DIR / "modules" / "jobs" / "digest_apply_state.json", {})
-    applied, needs = application_figures(days, jobs)
+    _, needs = application_figures(days, jobs)
+    applied = company_site_figures(days, jobs)
     board_state = read_json(CODE_DIR / "modules" / "jobs" / "board_apply_state.json", {})
     boards = board_figures(days, board_state)
     drafts = linkedin_drafts(board_state, config.get("linkedin_drafts"), now)
+    sites = site_figures(days, applied, board_state)
     applied = {day: applied[day] + boards["applied"][day] for day in days}
     needs = {day: needs[day] + boards["needsYou"][day] for day in days}
     rows = []
@@ -621,6 +649,7 @@ def collect(now: datetime | None = None) -> dict:
         "computer": tidy(config["computer"] or platform.node().split(".")[0] or "computer", 24),
         "days": by_day,
         **({"linkedinDrafts": drafts} if drafts else {}),
+        **({"sites": sites} if sites else {}),
         "lanes": read_lanes(config, now, by_day[days[0]], count_by_day(days, [row.get("at", "") for row in rows])[days[0]],
                             {"applied": boards["applied"][days[0]], "needsYou": boards["needsYou"][days[0]],
                              "sites": boards["sites"]}),
@@ -659,6 +688,34 @@ def certificates() -> ssl.SSLContext:
         if bundle and Path(bundle).is_file():
             return ssl.create_default_context(cafile=bundle)
     return ssl.create_default_context()
+
+
+LOCAL_PROXY = "http://localhost:3128"
+
+
+def answers(proxy: str, address: str = "https://api.github.com/") -> bool:
+    """Something answers there, with the given proxy or, with "", directly."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}),
+                                         urllib.request.HTTPSHandler(context=certificates()))
+    try:
+        opener.open(urllib.request.Request(address, headers={"User-Agent": "reachpilot-botfeed"}), timeout=10).close()
+        return True
+    except urllib.error.HTTPError as error:
+        return error.code != 407    # an answer of the site, unless it is the proxy that asks for a sign-in
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def find_way_out(environment=None, reached=answers) -> str:
+    """Names the office proxy for this run when the internet cannot be reached without it. -> the proxy, or "".
+
+    A scheduled task starts without the HTTPS_PROXY of a terminal. In the office gh and Python then reach nothing:
+    the applications feed failed every hour from 19 to 30 Dec 2026. At home the direct way works and is kept."""
+    environment = os.environ if environment is None else environment
+    if environment.get("HTTPS_PROXY") or environment.get("https_proxy") or reached("") or not reached(LOCAL_PROXY):
+        return ""
+    environment["HTTPS_PROXY"] = environment["HTTP_PROXY"] = LOCAL_PROXY
+    return LOCAL_PROXY
 
 
 def send(feed: dict, worker: str) -> tuple[int, str]:
@@ -839,12 +896,21 @@ def selftest() -> int:
     check("the job boards by day", (boards["applied"], boards["needsYou"]),
           ({"2026-12-01": 3, "2026-11-30": 1}, {"2026-12-01": 1, "2026-11-30": 0}))
     check("the job boards by site today", boards["sites"], {"LinkedIn": 2, "JobStreet": 1})
+    check("each site by day, a site with nothing is a 0", site_figures(days, {"2026-12-01": 4}, board_state),
+          {"2026-12-01": {"LinkedIn": 2, "JobStreet": 1, "Company sites": 4}, "2026-11-30": {"LinkedIn": 1, "JobStreet": 0, "Company sites": 0}})
+    check("no boards lane, no sites", site_figures(days, {}, {}), {})
     check("the job boards wait for him", list(boards["waiting"]), ["board:jobstreet:4"])
     check("a broken boards file", board_figures(days, {"jobs": "x"})["applied"], {"2026-12-01": 0, "2026-11-30": 0})
     check("both job lanes on their own lines",
           lane_results({**dict.fromkeys(FIGURES, 0), "applied": 5, "needsYou": 2}, 0,
                        {"applied": 3, "needsYou": 1, "sites": boards["sites"]}),
           {"auto-apply": "2 sent, 1 needs you today", "board-apply": "3 sent (JobStreet 1, LinkedIn 2), 1 needs you today"})
+    ways = []
+    for direct, local, named in ((True, True, ""), (False, True, ""), (False, False, ""), (False, True, "http://mine:1")):
+        given = {"HTTPS_PROXY": named} if named else {}
+        ways.append((find_way_out(given, lambda proxy: local if proxy else direct), given.get("HTTPS_PROXY", "")))
+    check("the way out: direct, the office proxy, none, the one that is named", ways,
+          [("", ""), (LOCAL_PROXY, LOCAL_PROXY), ("", ""), ("", "http://mine:1")])
     done = did_items(sessions, date(2026, 12, 1))
     check("what was done", [one["text"] for one in done], ["Port the keeper", "Partial: Fix the lane for (e-mail)"])
     check("a time carries its offset", bool(re.match(r"2026-11-30T20:00:00[+-]\d\d:\d\d$", done[0]["at"])), True)
@@ -863,7 +929,7 @@ def selftest() -> int:
     feed = collect()
     text = json.dumps(feed, ensure_ascii=False)
     check("the five required parts, plus only optional dates and confirmed drafts",
-          sorted(set(feed) - {"dates", "linkedinDrafts"}), ["computer", "days", "did", "lanes", "open"])
+          sorted(set(feed) - {"dates", "linkedinDrafts", "sites"}), ["computer", "days", "did", "lanes", "open"])
     if "linkedinDrafts" in feed:
         batch = feed["linkedinDrafts"]
         opt_in = load_config().get("linkedin_drafts")
